@@ -75,6 +75,14 @@ window.__ModuleLoader__.load({
 .dpm-stat-item { display: flex; flex-direction: column; gap: 2px; }
 .dpm-stat-value { font-size: 18px; font-weight: 600; }
 .dpm-inline { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; }
+.dpm-row[draggable="true"] { cursor: grab; }
+.dpm-row[data-dragging="true"] { opacity: .45; }
+.dpm-row[data-drop="true"] { box-shadow: inset 0 2px 0 0 var(--dsw-alias-brand-primary); }
+.dpm-grip { display: inline-flex; align-items: center; color: var(--dsw-alias-label-tertiary); flex-shrink: 0; }
+.dpm-icon-btn { appearance: none; display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; border-radius: 7px; border: 1px solid transparent; background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; flex-shrink: 0; }
+.dpm-icon-btn:hover:not(:disabled) { background: var(--dsw-alias-bg-layer-3); color: var(--dsw-alias-label-primary); }
+.dpm-icon-btn[data-kind="danger"]:hover:not(:disabled) { background: transparent; color: var(--dsw-alias-state-error-primary); }
+.dpm-icon-btn:disabled { opacity: .4; cursor: not-allowed; }
 `
 
     function Switch(props) {
@@ -90,6 +98,33 @@ window.__ModuleLoader__.load({
 
     function Badge(props) {
       return h('span', { className: 'dpm-badge', 'data-tone': props.tone || '' }, props.children)
+    }
+
+    const ICON_PATHS = {
+      trash: 'M4 7h16M9 7V5h6v2M6 7l1 12h10l1-12M10 11v5M14 11v5',
+      bolt: 'M13 3 5 13h5l-1 8 8-10h-5l1-8Z',
+      grip: 'M9 7h6M9 12h6M9 17h6',
+    }
+
+    /** 自带图标（不用宿主的 primitives 包，客户端拿不到）。 */
+    function Icon(props) {
+      const size = props.size ?? 14
+      return h(
+        'svg',
+        {
+          width: size,
+          height: size,
+          viewBox: '0 0 24 24',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: 1.8,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': 'true',
+          focusable: 'false',
+        },
+        h('path', { d: ICON_PATHS[props.name] || ICON_PATHS.grip }),
+      )
     }
 
     function formatBytes(bytes) {
@@ -116,6 +151,8 @@ window.__ModuleLoader__.load({
       const [latestBusy, setLatestBusy] = useState('')
       const [draft, setDraft] = useState({ name: '', url: '' })
       const [ghDraft, setGhDraft] = useState({ name: '', prefix: '' })
+      const [drag, setDrag] = useState(null)
+      const [dropAt, setDropAt] = useState('')
       const [error, setError] = useState(null)
 
       const config = state?.config ?? null
@@ -178,20 +215,22 @@ window.__ModuleLoader__.load({
           })
         })
 
-      const moveRegistry = (id, direction) =>
+
+      /** 把 fromId 拖到 toId 的位置，重排后把 order 归一成 10、20、30… */
+      const reorderRegistry = (fromId, toId) =>
         run('registry', async () => {
           await persist((next) => {
             const list = [...next.registries].sort((a, b) => a.order - b.order)
-            const index = list.findIndex((row) => row.id === id)
-            const target = index + direction
-            if (index === -1 || target < 0 || target >= list.length) return
-            const [item] = list.splice(index, 1)
-            list.splice(target, 0, item)
+            const from = list.findIndex((row) => row.id === fromId)
+            const to = list.findIndex((row) => row.id === toId)
+            if (from < 0 || to < 0 || from === to) return
+            const [item] = list.splice(from, 1)
+            list.splice(to, 0, item)
             list.forEach((row, position) => {
               row.order = (position + 1) * 10
             })
             next.registries = list
-          })
+          }, '已调整镜像源顺序')
         })
 
       const addRegistry = () =>
@@ -266,17 +305,6 @@ window.__ModuleLoader__.load({
           }
         })
 
-      const applyGithubMirror = (id) =>
-        run('github', async () => {
-          const result = await call('github.apply', { mirrorId: id })
-          applyGithubResult(result)
-          setNotice(
-            result.ok
-              ? { tone: 'ok', text: `已切换到 ${result.mirrorName}` }
-              : { tone: 'bad', text: result.error ?? '切换失败' },
-          )
-        })
-
       const testGithubMirrors = () =>
         run('github', async () => {
           const result = await call('github.test')
@@ -298,18 +326,61 @@ window.__ModuleLoader__.load({
         return saveGithub({ mirrors })
       }
 
-      const moveGithubMirror = (id, direction) => {
+
+      /** 加速源拖拽重排：第一个启用的就是默认使用的那个。 */
+      const reorderGithubMirror = (fromId, toId) => {
         const list = [...(state?.github?.mirrors ?? config.github.mirrors)].sort((a, b) => a.order - b.order)
-        const index = list.findIndex((item) => item.id === id)
-        const target = index + direction
-        if (index === -1 || target < 0 || target >= list.length) return
-        const [item] = list.splice(index, 1)
-        list.splice(target, 0, item)
+        const from = list.findIndex((item) => item.id === fromId)
+        const to = list.findIndex((item) => item.id === toId)
+        if (from < 0 || to < 0 || from === to) return undefined
+        const [item] = list.splice(from, 1)
+        list.splice(to, 0, item)
         list.forEach((row, position) => {
           row.order = (position + 1) * 10
         })
-        return saveGithub({ mirrors: list })
+        return saveGithub({ mirrors: list }, '已调整加速源顺序')
       }
+
+      /** 两个列表共用的拖拽事件；drop 后交给调用方决定怎么重排。 */
+      const dragRowProps = (kind, id, onReorder) => ({
+        draggable: busy === '',
+        onDragStart: (event) => {
+          setDrag({ kind, id })
+          try {
+            event.dataTransfer.effectAllowed = 'move'
+            event.dataTransfer.setData('text/plain', id)
+          } catch {
+            /* 某些环境不给 dataTransfer，拖拽仍能靠 state 工作 */
+          }
+        },
+        onDragOver: (event) => {
+          if (!drag || drag.kind !== kind || drag.id === id) return
+          event.preventDefault()
+          setDropAt(`${kind}:${id}`)
+        },
+        onDragLeave: () => setDropAt((current) => (current === `${kind}:${id}` ? '' : current)),
+        onDrop: (event) => {
+          event.preventDefault()
+          // drop 里优先读 dataTransfer：react 的 setDrag 可能还没生效，靠它兜底。
+          let carried = ''
+          try {
+            carried = event.dataTransfer?.getData('text/plain') || ''
+          } catch {
+            carried = ''
+          }
+          const from = drag?.kind === kind ? drag.id : carried || null
+          setDropAt('')
+          setDrag(null)
+          if (!from || from === id) return
+          onReorder(from, id)
+        },
+        onDragEnd: () => {
+          setDrag(null)
+          setDropAt('')
+        },
+        'data-dragging': drag?.kind === kind && drag.id === id ? 'true' : undefined,
+        'data-drop': dropAt === `${kind}:${id}` ? 'true' : undefined,
+      })
 
       const addGithubMirror = () => {
         const prefix = ghDraft.prefix.trim()
@@ -681,7 +752,8 @@ window.__ModuleLoader__.load({
               const test = tests[registry.id]
               return h(
                 'div',
-                { className: 'dpm-row', key: registry.id },
+                { className: 'dpm-row', key: registry.id, ...dragRowProps('registry', registry.id, reorderRegistry) },
+                h('span', { className: 'dpm-grip', title: '拖动排序', 'aria-hidden': 'true' }, h(Icon, { name: 'grip' })),
                 h(Switch, {
                   value: registry.enabled,
                   label: `${registry.name} 启停`,
@@ -703,23 +775,26 @@ window.__ModuleLoader__.load({
                 ),
                 h(
                   'button',
-                  { className: 'dpm-btn', disabled: busy !== '', title: '上移', onClick: () => void moveRegistry(registry.id, -1) },
-                  '↑',
+                  {
+                    className: 'dpm-icon-btn',
+                    title: busy === `test:${registry.id}` ? '测速中…' : '测速',
+                    'aria-label': `测速 ${registry.name}`,
+                    disabled: busy !== '',
+                    onClick: () => void testRegistry(registry.id),
+                  },
+                  h(Icon, { name: 'bolt' }),
                 ),
                 h(
                   'button',
-                  { className: 'dpm-btn', disabled: busy !== '', title: '下移', onClick: () => void moveRegistry(registry.id, 1) },
-                  '↓',
-                ),
-                h(
-                  'button',
-                  { className: 'dpm-btn', disabled: busy !== '', onClick: () => void testRegistry(registry.id) },
-                  busy === `test:${registry.id}` ? '测试中' : '测试',
-                ),
-                h(
-                  'button',
-                  { className: 'dpm-btn', 'data-kind': 'danger', disabled: busy !== '', onClick: () => void removeRegistry(registry.id) },
-                  '删除',
+                  {
+                    className: 'dpm-icon-btn',
+                    'data-kind': 'danger',
+                    title: '删除',
+                    'aria-label': `删除 ${registry.name}`,
+                    disabled: busy !== '',
+                    onClick: () => void removeRegistry(registry.id),
+                  },
+                  h(Icon, { name: 'trash' }),
                 ),
               )
             }),
@@ -914,10 +989,10 @@ window.__ModuleLoader__.load({
                       typeof mirror.lastMs === 'number'
                         ? h(Badge, { tone: mirror.lastOk ? 'ok' : 'bad' }, `${mirror.lastMs}ms`)
                         : null
-                    const active = Boolean(effectivePrefix) && effectivePrefix === mirror.prefix
                     return h(
                       'div',
-                      { className: 'dpm-row', key: mirror.id },
+                      { className: 'dpm-row', key: mirror.id, ...dragRowProps('github', mirror.id, reorderGithubMirror) },
+                      h('span', { className: 'dpm-grip', title: '拖动排序', 'aria-hidden': 'true' }, h(Icon, { name: 'grip' })),
                       h(Switch, {
                         value: mirror.enabled,
                         label: `${mirror.name} 启停`,
@@ -931,30 +1006,21 @@ window.__ModuleLoader__.load({
                           { className: 'dpm-inline' },
                           h('span', { className: 'dpm-name' }, mirror.name),
                           h(Badge, null, `#${index + 1}`),
-                          active ? h(Badge, { tone: 'brand' }, '正在使用') : null,
                           speed,
                         ),
                         h('div', { className: 'dpm-mono' }, mirror.prefix),
                       ),
                       h(
                         'button',
-                        { className: 'dpm-btn', disabled: busy !== '', title: '上移', onClick: () => void moveGithubMirror(mirror.id, -1) },
-                        '↑',
-                      ),
-                      h(
-                        'button',
-                        { className: 'dpm-btn', disabled: busy !== '', title: '下移', onClick: () => void moveGithubMirror(mirror.id, 1) },
-                        '↓',
-                      ),
-                      h(
-                        'button',
-                        { className: 'dpm-btn', disabled: busy !== '', onClick: () => void applyGithubMirror(mirror.id) },
-                        active ? '正在使用' : '用这个',
-                      ),
-                      h(
-                        'button',
-                        { className: 'dpm-btn', 'data-kind': 'danger', disabled: busy !== '', onClick: () => void removeGithubMirror(mirror.id) },
-                        '删除',
+                        {
+                          className: 'dpm-icon-btn',
+                          'data-kind': 'danger',
+                          title: '删除',
+                          'aria-label': `删除 ${mirror.name}`,
+                          disabled: busy !== '',
+                          onClick: () => void removeGithubMirror(mirror.id),
+                        },
+                        h(Icon, { name: 'trash' }),
                       ),
                     )
                   }),
