@@ -2,6 +2,22 @@
 
 版本号规则：只推进末级（`0.0.1 → 0.0.2 → …`）。升 `0.x.0` / `x.0.0` 必须由维护者主动提出。
 
+## 0.0.7
+
+交互收拾：拖拽排序、图标按钮、GitHub 源不再需要「用这个」。
+
+改动：
+- 镜像源与加速源都改成**拖拽排序**：按住行拖到目标位置即可，拖动中源行半透明、目标行顶部有高亮线；原来那一对 `↑` `↓` 文字按钮删掉
+- 每个源上的按钮改成**图标按钮**（自带内联 SVG，不依赖宿主的 primitives 包）：闪电=单源测速、垃圾桶=删除；`aria-label` 与 `title` 都带上源名，键盘/读屏可用
+- GitHub 加速源去掉「正在使用」徽标与「用这个」按钮：**排在最前的启用源就是默认**，顺序即优先级，拖一下就能换
+- `lib/github.js` 的 `activePrefix()` 不再参考 `github.active`，只取第一个启用源（`index.js` 里 `firstEnabledGithubPrefix()` 做同样的计算，返回给面板的 `effectivePrefix` 与 dispatch 实际注入的前缀永远一致）
+- 拖拽重排在 drop 时优先读 `dataTransfer`，不依赖 React state 是否已同步，避免快速拖放丢事件
+
+实测：
+- 面板镜像源 tab：4 行均可拖，拖第 2 行到第 1 位后顺序变成 `npm 官方源 / npmmirror 淘宝源 / …` 并提示「已调整镜像源顺序」，再拖回去复原
+- GitHub tab：无「正在使用」「用这个」，只剩删除图标；卡片头显示 `本次生效: https://ghfast.top/`（第一项）
+- `scripts/github-scope-check.mjs` 加到 19 项，新增「activePrefix 忽略旧版 active」断言
+
 ## 0.0.6
 
 安装时按 `priority` 挑包管理器，让「优先用 nub」真正生效。
