@@ -232,16 +232,32 @@ function registrySummary(config) {
   return orderedRegistries(config).map((item) => ({ id: item.id, name: item.name, url: item.url, order: item.order }))
 }
 
+/** 当前该用哪个前缀：第一个启用的源（顺序即优先级，面板里拖拽调整）。 */
+function firstEnabledGithubPrefix(github) {
+  if (!github || github.enabled === false) return null
+  const mirrors = [...(github.mirrors ?? [])].filter((item) => item && item.enabled).sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+  return mirrors[0]?.prefix ?? null
+}
+
 /** 全部 Host 方法。返回值必须是 JSON 可序列化。 */
 function createHandlers(ctx) {
   const env = process.env
+
+  const githubOf = async (github) => {
+    try {
+      const state = await githubStatus(github, env)
+      return { ...state, effectivePrefix: firstEnabledGithubPrefix(github) }
+    } catch (error) {
+      return { error: String(error?.message ?? error) }
+    }
+  }
 
   const snapshot = async (config) => {
     // 面板上的「重新检测」要看到最新结果，所以这里强制重探。
     const detected = await detectCached(config, true)
     let github = null
     try {
-      github = await githubStatus(config.github, env)
+      github = await githubOf(config.github)
     } catch (error) {
       github = { error: String(error?.message ?? error) }
     }
@@ -277,7 +293,7 @@ function createHandlers(ctx) {
     try {
       // GitHub 加速不再写用户 gitconfig，只在 dispatch 调 git 时用环境变量临时注入。
       // 这里只负责把旧版本留下的镜像块清掉（装过 0.0.5 之前版本的用户会有）。
-      const legacy = (await githubStatus(next.github, env)).legacyBlock
+      const legacy = (await githubOf(next.github)).legacyBlock
       effects.github = legacy ? await clearMirror(env) : { ok: true, removed: false, unchanged: true }
     } catch (error) {
       effects.github = { ok: false, error: String(error?.message ?? error) }
@@ -466,7 +482,7 @@ function createHandlers(ctx) {
 
     async 'github.status'() {
       const { config } = await loadConfig()
-      return await githubStatus(config.github, env)
+      return await githubOf(config.github)
     },
 
     /** 测速所有启用的镜像，把耗时回写到配置里（面板显示「上次 1.5s」）。 */
@@ -484,7 +500,7 @@ function createHandlers(ctx) {
           github: { ...config.github, mirrors, lastTestedAt: new Date().toISOString() },
         }),
       )
-      return { results, github: await githubStatus(saved.github, env) }
+      return { results, github: await githubOf(saved.github) }
     },
 
     /**
@@ -513,7 +529,7 @@ function createHandlers(ctx) {
         }
       }
       const legacy = await clearMirror(env)
-      return { ok: Boolean(outcome?.ok), applied: outcome, legacy, github: await githubStatus(saved.github, env) }
+      return { ok: Boolean(outcome?.ok), applied: outcome, legacy, github: await githubOf(saved.github) }
     },
 
     /** 指定某个镜像立刻生效（面板行上的「用这个」）。 */
@@ -523,7 +539,7 @@ function createHandlers(ctx) {
         mirrorId: typeof args?.mirrorId === 'string' && args.mirrorId !== '' ? args.mirrorId : undefined,
         autoTest: args?.autoTest === true,
       })
-      if (!outcome.ok) return { ...outcome, github: await githubStatus(config.github, env) }
+      if (!outcome.ok) return { ...outcome, github: await githubOf(config.github) }
       const saved = await saveConfig(
         normalizeConfig({
           ...config,
@@ -535,7 +551,7 @@ function createHandlers(ctx) {
           },
         }),
       )
-      return { ...outcome, github: await githubStatus(saved.github, env) }
+      return { ...outcome, github: await githubOf(saved.github) }
     },
 
     async 'shims.regenerate'() {
