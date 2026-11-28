@@ -425,27 +425,28 @@ window.__ModuleLoader__.load({
           await load()
         })
 
+      const INTERCEPT_NOTICE = {
+        pluginManager: (value) =>
+          value ? '已接管插件安装器（pnpmCommand 指向本插件 shim）' : '已还原插件安装器的 pnpmCommand',
+        pathShim: (value) => (value ? '已开启终端 shim 生成' : '已停止生成终端 shim'),
+        preferManager: (value) =>
+          value ? `安装时将按 ${config.priority.join(' > ')} 挑包管理器` : '安装时照调用方喊的名字走',
+      }
+
       const setIntercept = (key, value) =>
         run('intercept', async () => {
           const current = config.intercept
           const result = await call('intercept.set', {
             pluginManager: key === 'pluginManager' ? value : current.pluginManager,
             pathShim: key === 'pathShim' ? value : current.pathShim,
+            preferManager: key === 'preferManager' ? value : current.preferManager,
           })
           if (result.config) {
             setState((previous) => (previous ? { ...previous, ...result, config: result.config } : previous))
           }
           setNotice({
             tone: result.ok ? 'ok' : 'bad',
-            text: result.ok
-              ? key === 'pluginManager'
-                ? value
-                  ? '已接管插件安装器（pnpmCommand 指向本插件 shim）'
-                  : '已还原插件安装器的 pnpmCommand'
-                : value
-                  ? '已开启终端 shim 生成'
-                  : '已停止生成终端 shim'
-              : `操作失败：${result.error}`,
+            text: result.ok ? (INTERCEPT_NOTICE[key]?.(value) ?? '已更新') : `操作失败：${result.error}`,
           })
           await load()
         })
@@ -1110,6 +1111,30 @@ window.__ModuleLoader__.load({
                 value: config.intercept.pluginManager,
                 label: '接管插件安装',
                 onChange: (value) => void setIntercept('pluginManager', value),
+              }),
+            ),
+            h(
+              'div',
+              { className: 'dpm-row' },
+              h(
+                'div',
+                { className: 'dpm-col' },
+                h('div', { className: 'dpm-name' }, '安装时按优先级挑包管理器'),
+                h(
+                  'div',
+                  { className: 'dpm-note' },
+                  `按 ${config.priority.join(' > ')} 挑第一个启用且能安装的。宿主插件安装器写死了喊 pnpm，开着这个才会真的改用首选；关掉就照调用方喊的名字走。`,
+                ),
+                h(
+                  'div',
+                  { className: 'dpm-note' },
+                  '换管理器会换锁文件：在 pnpm 工作区里用 nub 装，会多出一个 nub.lock，不会写进 pnpm-lock.yaml。',
+                ),
+              ),
+              h(Switch, {
+                value: config.intercept.preferManager,
+                label: '优先首选管理器',
+                onChange: (value) => void setIntercept('preferManager', value),
               }),
             ),
             h(
