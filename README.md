@@ -1,12 +1,13 @@
 # dsh-pkg-manager
 
-DeepSeek Harness 的**包管理器中枢**：把本机的 `nub` / `bun` / `pnpm` / `yarn` / `npm` 收在一处管理，可配置多个镜像源、按顺序自动回退，并能接管 DSH「安装插件」按钮背后的命令。
+DeepSeek Harness 的**包管理器中枢**：把本机的 `nub` / `bun` / `pnpm` / `yarn` / `npm` 收在一处管理，可配置多个镜像源、按顺序自动回退，并能接管 DSH「安装插件」按钮背后的命令；还能给 GitHub 仓库安装走加速镜像。
 
 ## 它解决什么
 
 - 装插件 / 装依赖时只想用内网源，但源偶尔抽风 —— 现在可以配一串源，失败自动换下一个。
 - 机器上同时有 nub、bun、pnpm、yarn、npm，每个的缓存目录和清理命令都不一样 —— 现在一个页面看全、一键清。
 - DSH 自带的插件安装器只会调 `pnpm`，不认 bun/nub —— 现在可以把它的 `pnpmCommand` 接管到本插件的分发器上，安装动作就能享受同样的多源回退。
+- 从 GitHub 装插件要 clone 一个仓库 —— 现在可以配几个加速镜像，只在「经本插件执行的那次安装」临时生效（不改你的 `~/.gitconfig`、不影响你自己的 `git push`）。
 
 ## 安装
 
@@ -20,14 +21,15 @@ plugin_manager(action: "install_bundle", target: "<本包绝对路径或 npm 包
 
 ## 界面
 
-四个分区：
+五个分区：
 
 | 分区 | 能做什么 |
 | --- | --- |
 | 包管理器 | 看每个管理器的启停、版本、真实路径；点「下载安装」按内置安装命令装缺失的（nub 需自行安装）；行尾「检测升级」查最新版本，能升的显示「升级到 x.y.z」 |
 | 镜像源 | 增删镜像源、启停、↑↓ 排序、单个/全部测速；开关「失败后自动切换」并限制最多尝试数 |
 | 缓存 | 统计各管理器缓存目录与占用（带超时保护，超时标「不完整」），逐个清理 |
-| 拦截 | 接管「安装插件」按钮背后的命令；生成终端 shim；看最近拦截日志 |
+| 拦截 | 接管「安装插件」按钮背后的命令（连带同步弹窗里的安装源顺序）；生成终端 shim；看最近拦截日志 |
+| GitHub 加速 | 开关加速、开关「自动检测连接速度」、加速源列表（顺序即回退顺序，可上移/下移/设为当前/删除/添加）、当前生效前缀 |
 
 ## 工作原理
 
@@ -49,6 +51,22 @@ plugin_manager(action: "install_bundle", target: "<本包绝对路径或 npm 包
 
 **升级检测**：把「这个包管理器自己在 npm 上发的包」当成最新版本来源，按镜像源顺序问 `<registry>/<package>/latest`，第一个答上来的就用，再和本地 `--version` 比。比不过的语义说清楚：npm 上的 `nub` 是另一个库（版本号与本机 0.9.6 无关），所以 nub 标「无版本源」而不是误报可升级；Yarn 4 查的是分发包 `@yarnpkg/cli-dist`，升级交给 corepack，面板只给提示。有内置升级命令的直接给按钮（`npm install -g npm@latest` 等）。
 
+**GitHub 加速**：给人看得懂的一句话 —— 镜像只对**本插件派出去的那一次安装调用**生效，作用完即消失。
+
+技术上用的是 git 自己的环境变量配置（git 2.31+）：`bin/dispatch.js` 发现这次装的是 git 地址（`github:` / `git+https` / `git@` / `https://…`）时，给那个 pnpm 子进程加上
+
+```
+GIT_CONFIG_COUNT=1
+GIT_CONFIG_KEY_0=url.https://ghfast.top/https://github.com/.insteadOf
+GIT_CONFIG_VALUE_0=https://github.com/
+```
+
+pnpm 内部再调 `git clone` 会继承这份环境变量，所以克隆走镜像。**刻意不写 `~/.gitconfig`**：那是全局的，会连你自己 `git push` 的地址一起改写（0.0.5 的早期实现就是这么干的，实测推送直接报 `Invalid username or token`）。npm 包名不受影响，只有 git 地址才注入。
+
+预置三个实测可用的镜像（`ghfast.top` / `gh-proxy.com` / `ghproxy.net`，都验证过支持 git smart HTTP）；测速用 `git ls-remote` 而不是 HTTP HEAD —— 实测有两个镜像 HTTP 通、git 不通，用 HTTP 会选错。开启「自动检测连接速度」后，每次应用前先测一遍，取最快的那条。
+
+覆盖边界（如实说明）：宿主插件页点「安装」时，它自己的 `git ls-remote` 连接检查由宿主直接跑，不经过本插件，那一步用不到这里的加速；本机实测直连 `ls-remote` 有时 1.1 秒就通、有时 300 秒超时，取决于当时的网络。旧版本写过 `~/.gitconfig` 的用户，启动时会自动清掉那个遗留块。
+
 ## 配置存储
 
 `$DSH_HOME/pkg-manager/config.json`（原子写，先写 `.tmp` 再 rename）。读入时对默认值做归一化：字段缺失、旧版本残留、脏数据都退化为可用状态。默认优先级 `nub > bun > pnpm > yarn > npm`——本地都存在时取靠前的那个。
@@ -66,7 +84,14 @@ plugin_manager(action: "install_bundle", target: "<本包绝对路径或 npm 包
                    "url": "https://registry.npmmirror.com/", "enabled": true, "order": 10 }],
   "fallback": { "enabled": true, "maxAttempts": 0, "perAttemptTimeoutMs": 180000 },
   "intercept": { "pluginManager": false, "pathShim": false },
-  "cache": { "statsTimeoutMs": 20000 }
+  "cache": { "statsTimeoutMs": 20000 },
+  "github": {
+    "enabled": true,
+    "autoTest": false,
+    "active": "https://ghfast.top/",
+    "lastTestedAt": null,
+    "mirrors": [{ "id": "ghfast", "name": "ghfast.top", "prefix": "https://ghfast.top/", "enabled": true, "order": 10 }]
+  }
 }
 ```
 
@@ -75,22 +100,36 @@ plugin_manager(action: "install_bundle", target: "<本包绝对路径或 npm 包
 ```
 index.js            Host 半边：HTTP 路由 /api/pkg-manager + 各方法
 client.js           Client 半边：设置页（window.__ModuleLoader__.load）
-bin/dispatch.js     shim 背后的分发器（未知 id 拒绝、安装走回退、查询透传）
+bin/dispatch.js     shim 背后的分发器（未知 id 拒绝、安装走回退、查询透传、尊重 --registry）
 lib/config.js       默认表、归一化、原子读写
 lib/detect.js       真实 PATH 探测 + --version
 lib/exec.js         子进程执行（Windows 走 shell:true，参数安全校验）
 lib/cache.js        缓存目录定位、目录体积统计（带 deadline）、清理
 lib/runner.js       多镜像源回退执行器、命令模板
 lib/intercept.js    shim 生成 + 插件安装器 Config 接管
-scripts/smoke.mjs          不依赖 DSH 的冒烟测试
-scripts/fallback-demo.mjs  回退演示（临时把坏源排最前，跑完自动还原）
+lib/github.js       GitHub 加速：镜像测速、子进程环境变量注入、遗留块清理
+lib/latest.js       版本查询与比较
+scripts/smoke.mjs                   不依赖 DSH 的冒烟测试
+scripts/fallback-demo.mjs           回退演示（临时把坏源排最前，跑完自动还原）
+scripts/github-scope-check.mjs      作用范围 18 项断言：只对一次调用生效、不动 gitconfig（--net 加测速）
+scripts/github-check.mjs            遗留块清理路径的断言（加 --net 顺带测速）
+scripts/registry-override-check.mjs --registry 不被吞掉、且排回退链最前
+scripts/shim-check.mjs              cmd.exe / powershell 两套壳子都验一遍
+scripts/latest-check.mjs            五个管理器的版本来源能否查到
 ```
+
+运行期生成（不在仓库里）：`$DSH_HOME/pkg-manager/` 下的 `config.json`、`shim/`（壳子 + `launch.mjs` + `dispatch-target.json`）、`logs/dispatch.log`。GitHub 加速不再写任何文件，所以 `backup/` 只会留旧版本清理遗留块时的那几份。
 
 ## 开发
 
 ```bash
-node scripts/smoke.mjs          # 配置、探测、命令拼装、缓存统计
-node scripts/fallback-demo.mjs  # 多源回退：坏源失败 → 下一个源成功
+node scripts/smoke.mjs                   # 配置、探测、命令拼装、缓存统计
+node scripts/fallback-demo.mjs           # 多源回退：坏源失败 → 下一个源成功
+node scripts/github-scope-check.mjs      # GitHub 加速只对一次调用生效（--net 加测速）
+node scripts/github-check.mjs            # 遗留块清理路径（--net 加测速）
+node scripts/registry-override-check.mjs # 打进来的 --registry 被尊重且排最前
+node scripts/latest-check.mjs            # 五个管理器的版本来源
+node scripts/shim-check.mjs              # 重新生成 shim 并两套壳子各验一遍
 ```
 
 版本规则：**只推进末级版本号**（`0.0.1 → 0.0.2 → …`）。升到 `0.x.0` / `x.0.0` 必须由维护者主动提出，不做自动大版本跳跃。
@@ -135,6 +174,16 @@ node scripts/fallback-demo.mjs  # 多源回退：坏源失败 → 下一个源�
 - [x] 0.0.4 修复 `.ps1` shim 模板错误：原来把 `.cmd` 的内容原样塞进 `.ps1`（`@echo off`/`%*`/`exit /b`），Windows PowerShell 5.1 直接报 `Unexpected token`；改成真正的 PowerShell 模板
 - [x] 0.0.4 修复中文路径乱码：`cmd.exe` 按代码页 936、PowerShell 5.1 按 ANSI 读 shim 文件，UTF-8 的中文目录被读成 `涓汉`，node 报 `Cannot find module ...\涓汉\...\bin\dispatch.js`，插件页显示「无法获取插件信息」。改为壳子只含 ASCII + `dispatch-target.json` 存真实路径 + `launch.mjs` 用 UTF-8 读出
 - [x] 0.0.4 `scripts/shim-check.mjs`：重新生成后分别用 `cmd.exe` 与 `powershell.exe` 验 `--version` / `view chalk version` / `view --json` 干净度
+- [x] 0.0.3 `manager.upgrade` 真机验证：面板点「升级到 12.2.3」，34s 跑完，npm 11.20.0 → 12.2.3，行尾随即变「已是最新」，notice 显示「已升级：npm install -g npm@latest（34s）」
+- [x] 0.0.5 GitHub 加速实测：`ghfast.top` 1496ms / `gh-proxy.com` 2337ms / `ghproxy.net` 17570ms 可用（均支持 git smart HTTP），`hub.gitmirror.com` / `ghp.ci` 不通；直连 `ls-remote` 时快（1.1s）时慢（一次 300s 超时），所以加速是兜底而非常态刚需
+- [x] 0.0.5 `lib/github.js`：镜像测速（`git ls-remote`）+ `mirrorEnv` 子进程环境变量注入 + 旧版 gitconfig 遗留块的识别与清理。**不再写用户 gitconfig**（早期实现改写后连 `git push` 都走了镜像，被用户当场纠正）
+- [x] 0.0.5 镜像测速用 `git ls-remote --exit-code -- <镜像><探针仓库> HEAD`，而不是 HTTP HEAD（实测有镜像 HTTP 通、git 不通，用 HTTP 会选错源）
+- [x] 0.0.5 「GitHub 加速」tab：启用开关、自动检测连接速度、加速源列表（上移/下移/设为当前/删除/添加）、当前生效前缀，并写明「不改 ~/.gitconfig」与覆盖边界
+- [x] 0.0.5 启动 bootstrap 清掉旧版遗留的 gitconfig 块（`github.enabled` 默认 `true`，加速本身在每次安装时按需注入）
+- [x] 0.0.5 修复 `--registry` 被吞：`bin/dispatch.js` 原来把调用方的 `--registry` 直接丢弃，「添加插件」弹窗选「默认安装源 registry.npmjs.org」实际仍先试 npmmirror；现在显式指定的源排回退链最前
+- [x] 0.0.5 接管插件安装时同步安装器的 `registry` / `fallbackRegistries` 为本插件的镜像顺序；关闭接管只清理确实由我们写进去的值
+- [x] 0.0.5 `bin/dispatch.js` 加入口守卫 + 导出 `partition` / `registriesFor`，`scripts/registry-override-check.mjs` 8 项断言；端到端 `npm install is-number --registry https://registry.npmjs.org/` 走 shim，1648ms 一次成功、没退回 npmmirror
+- [x] 0.0.5 把「读/写插件安装器安装源」的实现搬进入口 `index.js`：`lib/*.js` 的改动在「禁用→启用」重载后不生效（ESM 模块缓存），放 lib 里改完看不到效果
 
 ### 待办
 
@@ -145,8 +194,9 @@ node scripts/fallback-demo.mjs  # 多源回退：坏源失败 → 下一个源�
 - [ ] 把界面文案抽到 `locale/*.json`（现在中文硬编码在 `client.js`）
 - [ ] 发布到 npm 并在 DSH 插件市场登记
 - [ ] client bundle 热更新：浏览器只在启动时列装 `client.js?rev=…`，改了界面必须手动刷新页面才生效（宿主未提供 client 热替换钩子）
-- [x] 0.0.3 `manager.upgrade` 真机验证：面板点「升级到 12.2.3」，34s 跑完，npm 11.20.0 → 12.2.3，行尾随即变「已是最新」，notice 显示「已升级：npm install -g npm@latest（34s）」
 - [ ] 版本检测只在「包管理器自己在 npm 上发过包」时可用，nub 这类没有就显示「无版本源」；若将来有官方 API 再补
+- [ ] GitHub 加速的镜像列表还没有「定期自动复测」：目前只有手动「全部测速」与开启自动测速时的应用前测速，镜像失效要么靠 noticed 报错、要么靠手动测
+- [ ] 「添加插件」弹窗的下拉是宿主内置 UI（`@deepseek-ai/dsh-client-ui-plugin-manager`），无法替换；我们只能通过同步 `registry` / `fallbackRegistries` 让它默认值跟着本插件走
 
 ### 已废弃
 

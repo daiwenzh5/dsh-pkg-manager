@@ -2,6 +2,35 @@
 
 版本号规则：只推进末级（`0.0.1 → 0.0.2 → …`）。升 `0.x.0` / `x.0.0` 必须由维护者主动提出。
 
+## 0.0.5
+
+GitHub 仓库安装加速（默认开启，可关），并修掉「添加插件」弹窗的安装源与实际情况不一致。
+
+新增：
+- `lib/github.js`：改写 GitHub 请求只对**本插件派出去的那一次调用**生效 —— 用 git 2.31+ 的环境变量配置（`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n`）注入 `url.<镜像>https://github.com/.insteadOf = https://github.com/`，不写 `~/.gitconfig`、不改任何文件、不影响你自己的 `git push`
+- 三个预置镜像（实测可用）：`ghfast.top` / `gh-proxy.com` / `ghproxy.net`；`hub.gitmirror.com`、`ghp.ci` 实测不通故不预置
+- 测速用 `git ls-remote --exit-code -- <镜像><探针仓库> HEAD`（**不用 HTTP HEAD**：实测有两个镜像 HTTP 通、git 不通，用 HTTP 会选错）
+- `bin/dispatch.js` 只在这次装的是 git 地址（`github:` / `git+https` / `git@` / `https://…`）时才注入，npm 包名一律不受影响；关闭加速即不注入
+- 旧版本写过 `~/.gitconfig` 的用户会看到「检测到遗留块并已自动清理」：`clearMirror` 保留下来只干这件事，bootstrap 与保存配置时各清一次
+- Host 四个接口：`github.status`（含 `effectivePrefix` 与 `legacyBlock`）/ `github.test`（全部测速并把耗时回写配置）/ `github.set`（改开关与自动测速，顺手清遗留块）/ `github.apply`（换当前生效镜像，不写文件）
+- `effectivePrefix`：手动用过的镜像优先，否则取启用列表里排第一的；`github.enabled` 默认 `true`
+
+界面：新增「GitHub 加速」tab —— 启用开关（徽标写「安装时使用 <前缀>」）、自动检测连接速度开关、加速源列表（顺序即回退顺序，可上移/下移/设为当前/删除/添加），说明文字明确写出「不写 ~/.gitconfig、不影响你自己的推送」以及覆盖边界。
+
+修复：
+- **`--registry` 不再被吞掉**：`bin/dispatch.js` 的分参以前把 `--registry` 直接丢弃，「添加插件」弹窗里选「默认安装源 registry.npmjs.org」实际仍先试 npmmirror。现在显式指定的源排到回退链最前（其余仍按配置顺序回退）
+- 接管插件安装时，把安装器的 `registry` / `fallbackRegistries` 同步成本插件的镜像顺序；关闭接管时只清理确实由我们写进去的值
+- `bin/dispatch.js` 增加入口守卫：被测试 `import` 时不再执行主流程，`partition` / `registriesFor` 可单测
+
+验证（本机）：
+- `node scripts/github-scope-check.mjs --net` 18 项断言全过（env 注入键值正确、不挤掉调用方已有配置、注入时 git 能读到而**不注入时读不到**、`origin` 与 `--push` 仍是直连 github、只有 git 地址才注入、`activePrefix` 四种情形、镜像 ls-remote 2121ms 可用）
+- `node scripts/github-check.mjs` 全过（该脚本现在守的是「清理旧遗留块」这条路径：块幂等、只替换、clear 完全还原、外来 insteadOf 识别）
+- `scripts/github-check.mjs --net`：`ghfast 1795ms` / `ghproxy 5006ms` / `ghproxynet 12804ms`
+- 面板：测速 19967ms（三源串行）、`github.set {autoTest:true}` 15200ms 后 `chosenBy=speed` 选中最快源、`github.apply {mirrorId:'ghproxy'}` 1562ms 生效
+- `node scripts/registry-override-check.mjs` 8 项断言全过；端到端 `npm install is-number --registry https://registry.npmjs.org/` 走 shim 分发器，stderr 显示「调用方指定 https://registry.npmjs.org/ 成功（1648ms）」，没有退回 npmmirror
+
+已知限制：`lib/*.js` 的改动在宿主「禁用→启用」重载后不生效（ESM 模块缓存，连 `?v=` 查询串都挡不住），必须重启 DSH；入口 `index.js` 的改动重载即生效。
+
 ## 0.0.4
 
 修 shim 在中文路径机器上的两个硬故障 —— 开着「接管插件安装」时，插件页会报「无法获取插件信息」。
