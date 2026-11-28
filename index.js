@@ -1,0 +1,379 @@
+// dsh-pkg-manager · Host 半边
+//
+// 职责：所有「碰机器」的事都在这边做 —— 探测本地包管理器、跑安装/清理、统计缓存、
+// 改写插件安装器的 pnpmCommand、生成 shim。Client 半边只通过一条 HTTP 路由调进来。
+import { readFile } from 'node:fs/promises'
+import path from 'node:path'
+
+// 为什么要动态 import 带版本串：
+// DSH 重载插件（禁用→启用）只会重新执行本入口模块，本文件里的相对导入（./lib/*.js）
+// 会命中 ESM 模块缓存 —— 改了 lib 里的代码，重载插件看不到变化，必须重启整个 DSH。
+// 给子模块的 URL 加一个随每次加载变化的查询串，重载后就是新代码，省掉一次重启。
+const MODULE_REV = String(Date.now())
+const lib = (file) => import(`./lib/${file}.js?v=${MODULE_REV}`)
+
+const [{ configDir, loadConfig, saveConfig, normalizeConfig }, { detectAll, platformInfo }, { cacheStatsAll, cleanCache, formatBytes }, { runWithFallback, orderedRegistries, buildInstallArgv }, { runShell }, interceptLib] =
+  await Promise.all([
+    lib('config'),
+    lib('detect'),
+    lib('cache'),
+    lib('runner'),
+    lib('exec'),
+    lib('intercept'),
+  ])
+
+const {
+  applyPluginManagerIntercept,
+  readPluginManagerPnpmCommand,
+  resolveNodeForShim,
+  shimDir,
+  writeShims,
+} = interceptLib
+
+export const name = 'dsh-pkg-manager'
+// 只强制依赖 connection（HTTP 路由挂它）。configEditor 用 ctx.get 软取：
+// 写 inject: { required, optional } 的旧形状在部分版本会被当成服务名遍历，
+// 表现为 “waiting for services: required, optional” 一直 pending。
+export const inject = ['connection']
+
+const ROUTE_PATH = '/api/pkg-manager'
+const CACHE_SNAPSHOT_TTL_MS = 5 * 60 * 1000
+const DETECT_SNAPSHOT_TTL_MS = 60 * 1000
+
+/** 缓存统计的内存快照：见 cache.stats 的注释。 */
+let cacheSnapshot = null
+
+/**
+ * 探测结果的内存快照：一轮探测要跑 5 次 `<pm> --version`（本机 1.5~4s），
+ * 而缓存统计、清理都只要「可执行路径 + 缓存目录」，短时间复用即可。
+ */
+let detectSnapshot = null
+
+async function detectCached(config, force = false) {
+  if (!force && detectSnapshot && Date.now() - detectSnapshot.at < DETECT_SNAPSHOT_TTL_MS) {
+    return detectSnapshot.value
+  }
+  const value = await detectAll(config, process.env)
+  detectSnapshot = { at: Date.now(), value }
+  return value
+}
+
+/** 探测一个镜像源是否可用：直接请求某个包的 metadata（HEAD 有的源不支持，用 GET 但只读一小段）。 */
+async function testRegistry(registry, options = {}) {
+  const { timeoutMs = 8000, probePackage = 'chalk' } = options
+  const started = Date.now()
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const url = `${registry.url.replace(/\/$/, '')}/${probePackage}`
+    const response = await fetch(url, {
+      method: 'GET',
+      signal: controller.signal,
+      headers: { accept: 'application/vnd.npm.install-v1+json, application/json' },
+    })
+    const elapsed = Date.now() - started
+    if (!response.ok) {
+      return { id: registry.id, ok: false, ms: elapsed, status: response.status, error: `HTTP ${response.status}` }
+    }
+    const text = await response.text()
+    let parsedOk = false
+    try {
+      const data = JSON.parse(text)
+      parsedOk = typeof data === 'object' && data !== null && Boolean(data.versions || data.name)
+    } catch {
+      parsedOk = false
+    }
+    return {
+      id: registry.id,
+      ok: parsedOk,
+      ms: elapsed,
+      status: response.status,
+      error: parsedOk ? null : '返回内容不是有效的 npm metadata',
+    }
+  } catch (error) {
+    return {
+      id: registry.id,
+      ok: false,
+      ms: Date.now() - started,
+      status: null,
+      error: controller.signal.aborted ? `超时（${timeoutMs}ms）` : String(error?.message ?? error),
+    }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function tailLog(lines = 100) {
+  try {
+    const text = await readFile(path.join(configDir(), 'logs', 'dispatch.log'), 'utf8')
+    const all = text.trim().split(/\r?\n/).filter(Boolean)
+    return { lines: all.slice(-Math.max(1, Math.min(lines, 500))), total: all.length }
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return { lines: [], total: 0 }
+    return { lines: [`读取日志失败：${error?.message ?? error}`], total: 0 }
+  }
+}
+
+function registrySummary(config) {
+  return orderedRegistries(config).map((item) => ({ id: item.id, name: item.name, url: item.url, order: item.order }))
+}
+
+/** 全部 Host 方法。返回值必须是 JSON 可序列化。 */
+function createHandlers(ctx) {
+  const env = process.env
+
+  const snapshot = async (config) => {
+    // 面板上的「重新检测」要看到最新结果，所以这里强制重探。
+    const detected = await detectCached(config, true)
+    return {
+      config,
+      detected,
+      platform: platformInfo(),
+      registries: registrySummary(config),
+      pnpmCommand: readPluginManagerPnpmCommand(ctx),
+      shim: { dir: shimDir(), node: await resolveNodeForShim(env) },
+    }
+  }
+
+  return {
+    async 'config.get'() {
+      const { config, existed, error } = await loadConfig()
+      const data = await snapshot(config)
+      return { ...data, configExisted: existed, configError: error, configPath: configDir() }
+    },
+
+    async 'config.save'(args) {
+      const next = await saveConfig(normalizeConfig(args?.config))
+      // 配置可能改了命令路径/优先级，探测结果和缓存快照都要作废。
+      detectSnapshot = null
+      cacheSnapshot = null
+      // 拦截开关随保存即时生效（改 plugin-manager Config 会走 Loader 的常规生命周期）
+      if (next.intercept.pluginManager) {
+        await writeShims(next, env)
+        await applyPluginManagerIntercept(ctx, next, true, env)
+      } else {
+        const current = readPluginManagerPnpmCommand(ctx)
+        if (typeof current === 'string' && current.includes(shimDir())) {
+          await applyPluginManagerIntercept(ctx, next, false, env)
+        }
+      }
+      return await snapshot(next)
+    },
+
+    async 'detect'() {
+      const { config } = await loadConfig()
+      return await snapshot(config)
+    },
+
+    async 'manager.install'(args) {
+      const { config } = await loadConfig()
+      const manager = config.managers.find((item) => item.id === args?.id)
+      if (!manager) return { ok: false, error: `没有这个包管理器：${args?.id}` }
+      const command = String(args?.command ?? manager.install?.command ?? '').trim()
+      if (command === '') {
+        return { ok: false, error: '该包管理器没有可用的安装命令，请先在高级设置里填写', note: manager.install?.note ?? '' }
+      }
+      const result = await runShell(command, { env, timeoutMs: 600000 })
+      // 装完立刻重新探测，面板直接看到结果
+      const detected = await detectCached(config, true)
+      return {
+        ok: result.code === 0 && !result.timedOut,
+        command,
+        code: result.code,
+        timedOut: result.timedOut,
+        output: [result.stdout, result.stderr].filter(Boolean).join('\n').slice(-4000),
+        error: result.code === 0 ? null : result.error ?? `退出码 ${result.code}`,
+        detected,
+      }
+    },
+
+    async 'registry.test'(args) {
+      const { config } = await loadConfig()
+      const target = config.registries.find((item) => item.id === args?.id)
+      if (!target) return { ok: false, error: `没有这个镜像源：${args?.id}` }
+      const result = await testRegistry(target)
+      return result
+    },
+
+    async 'registry.testAll'() {
+      const { config } = await loadConfig()
+      const results = []
+      for (const registry of config.registries) results.push(await testRegistry(registry))
+      return { results }
+    },
+
+    async 'cache.stats'(args) {
+      // 一次完整统计要跑 5 个 --version 再加十几万个 stat（本机约 10s），
+      // 所以结果留一份内存快照：面板打开先用上次结果，只有点「重新统计」才真去数。
+      const refresh = args?.refresh === true
+      if (!refresh && cacheSnapshot && Date.now() - cacheSnapshot.at < CACHE_SNAPSHOT_TTL_MS) {
+        return { ...cacheSnapshot.value, cached: true, cachedAgeMs: Date.now() - cacheSnapshot.at }
+      }
+      const { config } = await loadConfig()
+      const detectStarted = Date.now()
+      const detected = await detectCached(config)
+      const detectMs = Date.now() - detectStarted
+      const statsStarted = Date.now()
+      const rows = await cacheStatsAll(config, detected.managers)
+      const statsMs = Date.now() - statsStarted
+      const totalBytes = rows.reduce((sum, row) => sum + (row.bytes ?? 0), 0)
+      const value = {
+        rows,
+        totalBytes,
+        totalText: formatBytes(totalBytes),
+        timing: { detectMs, statsMs, totalMs: detectMs + statsMs },
+      }
+      cacheSnapshot = { at: Date.now(), value }
+      return { ...value, cached: false }
+    },
+
+    async 'cache.clean'(args) {
+      const { config } = await loadConfig()
+      const manager = config.managers.find((item) => item.id === args?.id)
+      if (!manager) return { ok: false, error: `没有这个包管理器：${args?.id}` }
+      const detected = await detectCached(config)
+      const row = detected.managers.find((item) => item.id === manager.id)
+      const result = await cleanCache(manager, row, { env, timeoutMs: 300000 })
+      cacheSnapshot = null
+      return result
+    },
+
+    async 'intercept.set'(args) {
+      const { config } = await loadConfig()
+      const next = normalizeConfig({
+        ...config,
+        intercept: {
+          pluginManager: Boolean(args?.pluginManager),
+          pathShim: Boolean(args?.pathShim),
+        },
+      })
+      const saved = await saveConfig(next)
+      const written = await writeShims(saved, env)
+      const applied = await applyPluginManagerIntercept(ctx, saved, saved.intercept.pluginManager, env)
+      return {
+        ok: written.ok && applied.ok,
+        config: saved,
+        shim: written,
+        pluginManagerCommand: applied.pnpmCommand ?? null,
+        error: applied.error ?? written.error ?? null,
+      }
+    },
+
+    async 'shims.regenerate'() {
+      const { config } = await loadConfig()
+      const written = await writeShims(config, env)
+      return written
+    },
+
+    async 'run.install'(args) {
+      const { config } = await loadConfig()
+      const spec = String(args?.spec ?? '').trim()
+      if (spec === '') return { ok: false, error: '缺少包名' }
+      const requested = String(args?.managerId ?? '').trim()
+      const detected = await detectCached(config)
+      // 指定了就用指定的；没指定（或指定的没装）就按优先级挑第一个「已安装且启用」的
+      const explicit = config.managers.find((item) => item.id === requested && item.enabled)
+      const manager =
+        (explicit && detected.managers.find((row) => row.id === explicit.id)?.found ? explicit : null) ??
+        config.priority
+          .map((id) => config.managers.find((item) => item.id === id && item.enabled))
+          .find((item) => item && detected.managers.find((row) => row.id === item.id)?.found)
+      if (!manager) return { ok: false, error: '没有可用的包管理器（检查启停状态与本机安装情况）' }
+      const outcome = await runWithFallback(manager, config, spec, {
+        env,
+        cwd: typeof args?.cwd === 'string' && args.cwd ? args.cwd : process.cwd(),
+        global: Boolean(args?.global),
+        extraArgs: Array.isArray(args?.extraArgs) ? args.extraArgs.map(String) : [],
+      })
+      return { ...outcome, manager: manager.id }
+    },
+
+    async 'command.preview'(args) {
+      const { config } = await loadConfig()
+      const spec = String(args?.spec ?? '<包名>')
+      const managerId = String(args?.managerId ?? config.priority[0] ?? 'pnpm')
+      const manager = config.managers.find((item) => item.id === managerId) ?? config.managers[0]
+      const registries = orderedRegistries(config)
+      return {
+        manager: manager.id,
+        registries: registries.map((registry) => ({
+          id: registry.id,
+          name: registry.name,
+          url: registry.url,
+          argv: buildInstallArgv(manager, spec, registry, { extraArgs: [] }),
+        })),
+      }
+    },
+
+    async 'logs.tail'(args) {
+      return await tailLog(Number(args?.lines ?? 100))
+    },
+
+    async 'open.configDir'() {
+      // 只是回路径，别在宿主里弹资源管理器（那是 Client 的事）
+      return { dir: configDir() }
+    },
+  }
+}
+
+function routeFetch(handlers) {
+  return async (request) => {
+    let payload
+    try {
+      payload = await request.json()
+    } catch {
+      return Response.json({ ok: false, error: '请求体不是 JSON' }, { status: 400 })
+    }
+    const method = typeof payload?.method === 'string' ? payload.method : ''
+    const handler = handlers[method]
+    if (!handler) {
+      return Response.json({ ok: false, error: `未知方法：${method || '(空)'}` }, { status: 404 })
+    }
+    try {
+      const value = await handler(payload?.args ?? {})
+      return Response.json({ ok: true, value: value === undefined ? null : value })
+    } catch (error) {
+      return Response.json(
+        { ok: false, error: String(error?.message ?? error), stack: String(error?.stack ?? '') },
+        { status: 500 },
+      )
+    }
+  }
+}
+
+export function apply(ctx, config) {
+  const handlers = createHandlers(ctx)
+
+  ctx.effect(() => {
+    const dispose = ctx.connection.fetch.register({
+      path: ROUTE_PATH,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: routeFetch(handlers),
+    })
+    return () => {
+      Promise.resolve(dispose()).catch(() => {})
+    }
+  }, 'pkg-manager: route')
+
+  // 启动时如果接管开着，补一次 shim + 改写，避免 profile 升级后 shim 路径失效
+  ctx.effect(() => {
+    let cancelled = false
+    void (async () => {
+      const { config: current } = await loadConfig()
+      if (cancelled) return
+      if (!current.intercept.pluginManager) return
+      try {
+        await writeShims(current, process.env)
+        await applyPluginManagerIntercept(ctx, current, true, process.env)
+      } catch {
+        // 启动阶段失败不阻塞插件加载，面板里能看到状态
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, 'pkg-manager: intercept bootstrap')
+
+  void config
+}
