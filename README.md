@@ -24,7 +24,7 @@ plugin_manager(action: "install_bundle", target: "<本包绝对路径或 npm 包
 
 | 分区 | 能做什么 |
 | --- | --- |
-| 包管理器 | 看每个管理器的启停、版本、真实路径；点「下载安装」按内置安装命令装缺失的（nub 需自行安装） |
+| 包管理器 | 看每个管理器的启停、版本、真实路径；点「下载安装」按内置安装命令装缺失的（nub 需自行安装）；行尾「检测升级」查最新版本，能升的显示「升级到 x.y.z」 |
 | 镜像源 | 增删镜像源、启停、↑↓ 排序、单个/全部测速；开关「失败后自动切换」并限制最多尝试数 |
 | 缓存 | 统计各管理器缓存目录与占用（带超时保护，超时标「不完整」），逐个清理 |
 | 拦截 | 接管「安装插件」按钮背后的命令；生成终端 shim；看最近拦截日志 |
@@ -47,6 +47,8 @@ plugin_manager(action: "install_bundle", target: "<本包绝对路径或 npm 包
 - 其他（`run` / `build` / `exec` / `dlx` …）→ 原样透传
 - 未知的管理器 id → 退出码 64，绝不悄悄换一个别的管理器去装东西
 
+**升级检测**：把「这个包管理器自己在 npm 上发的包」当成最新版本来源，按镜像源顺序问 `<registry>/<package>/latest`，第一个答上来的就用，再和本地 `--version` 比。比不过的语义说清楚：npm 上的 `nub` 是另一个库（版本号与本机 0.9.6 无关），所以 nub 标「无版本源」而不是误报可升级；Yarn 4 查的是分发包 `@yarnpkg/cli-dist`，升级交给 corepack，面板只给提示。有内置升级命令的直接给按钮（`npm install -g npm@latest` 等）。
+
 ## 配置存储
 
 `$DSH_HOME/pkg-manager/config.json`（原子写，先写 `.tmp` 再 rename）。读入时对默认值做归一化：字段缺失、旧版本残留、脏数据都退化为可用状态。默认优先级 `nub > bun > pnpm > yarn > npm`——本地都存在时取靠前的那个。
@@ -57,12 +59,14 @@ plugin_manager(action: "install_bundle", target: "<本包绝对路径或 npm 包
   "priority": ["nub", "bun", "pnpm", "yarn", "npm"],
   "managers": [{ "id": "pnpm", "command": "pnpm", "enabled": true,
                  "cacheQuery": ["store", "path"], "cacheClean": ["store", "prune"],
-                 "install": { "command": "npm i -g pnpm", "note": "…" } }],
+                 "install": { "command": "npm i -g pnpm", "note": "…" },
+                 "versionSource": { "package": "pnpm" },
+                 "upgrade": { "command": ["pnpm", "self-update"], "note": "pnpm self-update" } }],
   "registries": [{ "id": "npmmirror", "name": "npmmirror 淘宝源",
                    "url": "https://registry.npmmirror.com/", "enabled": true, "order": 10 }],
   "fallback": { "enabled": true, "maxAttempts": 0, "perAttemptTimeoutMs": 180000 },
   "intercept": { "pluginManager": false, "pathShim": false },
-  "cache": { "statsTimeoutMs": 4000 }
+  "cache": { "statsTimeoutMs": 20000 }
 }
 ```
 
@@ -122,6 +126,12 @@ node scripts/fallback-demo.mjs  # 多源回退：坏源失败 → 下一个源�
 - [x] 0.0.2 `cache.stats` 增加 `timing`（探测 / 统计 / 合计耗时），排查慢在哪一眼可见
 - [x] 0.0.2 修复 `env is not defined`：模块级函数拿不到 `createHandlers` 闭包里的 `env`，改用 `process.env`
 - [x] 0.0.2 开关可视化补全：轨道改用 `--dsw-alias-bg-layer-3` 并加 `--dsw-alias-border-l3` 描边，关闭态能看出是开关
+- [x] 0.0.3 版本查询：`lib/latest.js` 走镜像源问 `<package>/latest`，按 `compareVersions` 判 `outdated`；`scripts/latest-check.mjs` 可命令行复核（本机 npm 11.20.0 → 12.2.3 有升级，其余三个最新，nub 无版本源）
+- [x] 0.0.3 升级检测接口：`manager.latest` / `manager.latestAll({refresh})`（5 分钟快照）/ `manager.upgrade`（内置命令，升级后强制重探并清空三份快照）
+- [x] 0.0.3 配置新增 `versionSource.package` 与 `upgrade.command` / `upgrade.note`：nub 无版本源（npm 上的 `nub` 是另一个库），yarn 查 `@yarnpkg/cli-dist` 并提示 corepack 升级
+- [x] 0.0.3 界面：「已安装 · 版本号」徽标移到行尾替代「已就绪」，行尾按状态显示 检测升级 / 检测中… / 已是最新 / 升级到 x.y.z / 可升 x.y.z / 无版本源；卡片头加「检测升级」批量查询
+- [x] 0.0.3 修复：没有版本源的条目不判「检测失败」，改 `skipped` 语义显示灰字「无版本源」
+- [x] 0.0.3 纠正 0.0.2 的结论：`?v=<timestamp>` 动态 import 在 DSH 0.2.2-rc.5 上仍被模块缓存挡住（改 `lib/latest.js` 后重载返回旧逻辑，搬进入口 `index.js` 立刻生效）。现状：**入口改动重载生效，`lib/*` 改动要重启 DSH**
 
 ### 待办
 
@@ -132,6 +142,8 @@ node scripts/fallback-demo.mjs  # 多源回退：坏源失败 → 下一个源�
 - [ ] 把界面文案抽到 `locale/*.json`（现在中文硬编码在 `client.js`）
 - [ ] 发布到 npm 并在 DSH 插件市场登记
 - [ ] client bundle 热更新：浏览器只在启动时列装 `client.js?rev=…`，改了界面必须手动刷新页面才生效（宿主未提供 client 热替换钩子）
+- [x] 0.0.3 `manager.upgrade` 真机验证：面板点「升级到 12.2.3」，34s 跑完，npm 11.20.0 → 12.2.3，行尾随即变「已是最新」，notice 显示「已升级：npm install -g npm@latest（34s）」
+- [ ] 版本检测只在「包管理器自己在 npm 上发过包」时可用，nub 这类没有就显示「无版本源」；若将来有官方 API 再补
 
 ### 已废弃
 

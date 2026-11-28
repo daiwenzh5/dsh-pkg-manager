@@ -2,6 +2,32 @@
 
 版本号规则：只推进末级（`0.0.1 → 0.0.2 → …`）。升 `0.x.0` / `x.0.0` 必须由维护者主动提出。
 
+## 0.0.3
+
+包管理器行改成「右侧版本徽标 + 行尾升级控件」，并提供版本查询与一键升级。
+
+新增：
+- `lib/latest.js`：`parseVersion` / `compareVersions`（预发布排在正式版之前）/ `fetchLatestVersion`（按镜像源顺序问 `<registry>/<package>/latest`，第一个答上来的就用）/ `checkLatest`（比对本地 `--version` 与最新版本，给出 `outdated` / `upgradable`）
+- Host 三个接口：`manager.latest`（单个）、`manager.latestAll({refresh})`（全部，5 分钟快照）、`manager.upgrade`（跑内置升级命令，之后强制重探并清空探测/统计/版本快照）
+- 每个包管理器新增两项配置：`versionSource.package`（去 npm 镜像源查哪个包）与 `upgrade.command` / `upgrade.note`
+
+界面：
+- 「已安装 · 版本号」徽标从名称右侧挪到行尾，替代原来的「已就绪」按钮
+- 行尾控件按状态显示：未安装 →「下载安装」；已装未检测 →「检测升级」；检测中 →「检测中…」；最新 →「已是最新」；可升级且有内置命令 →「升级到 x.y.z」主按钮；可升级但没内置命令 → 灰字「可升 x.y.z」（附升级方式提示）；没有版本源 → 灰字「无版本源」
+- 卡片头加「检测升级」，一次查完五个，结果用一条 notice 汇总
+
+真机验证（DSH 0.2.2-rc.5，desktop profile）：
+- 检测：五个一起查，`bun 1.4.5` / `pnpm 12.23.0` / `yarn 4.19.0` 显示「已是最新」，`npm 11.20.0 → 12.2.3` 显示「升级到 12.2.3」，`nub` 显示「无版本源」，notice「检测完成：npm → 12.2.3 可升级」
+- 升级：点按钮实跑 `npm install -g npm@latest`，34s 完成，行尾徽标立刻变「已安装 · 12.2.3」+「已是最新」，notice「已升级：npm install -g npm@latest（34s）」
+
+刻意不做版本检测的对象：
+- **nub**：npm 上的 `nub` 是另一个库（`Uniqueness functions`，homepage `github.com/substack/node-nub`），版本号与本机 0.9.6 毫无关系，拿它比会一直误报「可升级」，因此 `versionSource` 设 `null`
+- **yarn**：本机是 Yarn 4（`4.19.0`），npm 上的 `yarn` 只到 `1.22.22` 不能用，改查分发包 `@yarnpkg/cli-dist`；升级由 corepack 管，只给提示不自动跑
+
+修复：
+- 没有版本源的条目曾被判成「检测失败」（`error: 没有可用的版本来源`），改为 `skipped: true` 语义，面板显示灰字「无版本源」
+- `?.` 修正：`manager.versionSource?.package` 为空即短路，不发网络请求
+
 ## 0.0.2
 
 在真实 DSH（0.2.2-rc.5，desktop profile）里从安装到交互全流程跑通，修掉五个会在真机上冒出来的问题。
@@ -17,6 +43,7 @@
 - 缓存统计加两处缓存：探测结果缓存 60s（一轮探测要跑 5 次 `--version`，本机 1.6~4s），统计结果缓存 5 分钟。切回「缓存」页直接用上次结果，只有点「重新统计」或清理过缓存才重算（`cache.stats` 返回 `cached` / `cachedAgeMs`）
 - `cache.stats` 返回 `timing`（`detectMs` / `statsMs` / `totalMs`），面板与排查都能看到时间花在哪
 - 更新：`index.js` 的子模块改成带版本串的动态 import —— **宿主重载插件只重新执行入口模块，相对导入的 `./lib/*.js` 会命中 ESM 模块缓存**，改 lib 里的代码重载后不生效（曾因此白查一轮：新统计逻辑 bench 3.4s，页面里仍 13.3s）。现在每次加载都带 `?v=<timestamp>`，改完禁用→启用即生效，不用重启 DSH
+  - **0.0.3 实测修正**：`?v=` 这个办法在 DSH 0.2.2-rc.5 上**并不成立** —— 改 `lib/latest.js` 的 `skipped` 分支后禁用→启用，`manager.latest` 返回的仍是旧逻辑（`error: 没有可用的版本来源`）；把同一个判断搬到入口 `index.js` 后立刻生效。结论：**入口模块改动重载即生效，`lib/*` 改动仍需重启 DSH**，写逻辑时把「必须立刻验证」的部分放在入口
 - 修复 `detectCached` 里误用 `createHandlers` 闭包内的 `env`（模块作用域没有它，`ReferenceError: env is not defined` 会让 `detect` / `cache.stats` 全挂），改用 `process.env`
 
 其他：
