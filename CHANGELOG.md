@@ -2,6 +2,27 @@
 
 版本号规则：只推进末级（`0.0.1 → 0.0.2 → …`）。升 `0.x.0` / `x.0.0` 必须由维护者主动提出。
 
+## 0.0.6
+
+安装时按 `priority` 挑包管理器，让「优先用 nub」真正生效。
+
+问题：宿主插件安装器写死了喊 `pnpm`（`pnpm add` / `pnpm view`），而分发器以前是「调用方点名谁就用谁，`priority` 只作兜底」。所以哪怕 nub 排第一、接管也开了，装插件时跑的仍然是 pnpm。
+
+新增：
+- `bin/dispatch.js` 的 `chooseInstallManager(config, requested)`：`intercept.preferManager`（默认 `true`）为真时，按 `priority`（默认 `nub > bun > pnpm > yarn > npm`）挑第一个「启用 + 有安装模板」的；挑不到才退回调用方点名的那个。`pickInstallManager()` 只对**安装类**命令生效（`add` / `install` / `i` / `ci` / `a`），`view` / `run` 这类一律原样透传
+- `lib/runner.js` 导出 `hasInstallTemplate(id)`，用来判断某个管理器是否真的会装包（而不是只看它在不在）
+- 面板拦截分区新增「安装时按优先级挑包管理器」开关；`intercept.set` 改成只改传进来的字段（原来面板点一个开关会把另外两个重置成 `false`）
+- `scripts/prefer-manager-check.mjs`：9 项断言（点名 pnpm/npm/bun 都选 nub、关开关选回 pnpm、nub→bun→pnpm→yarn 逐级回退、改 `priority` 顺序生效、没有安装模板的 id 被跳过）
+
+实测：
+- shim `pnpm.cmd add is-odd` → 日志「按优先级用 nub 执行安装（调用方请求的是 pnpm）」，`nub add is-odd` 走 npmmirror **695ms** 成功，生成 `node_modules` + `nub.lock`
+- `preferManager=false` 时同一命令仍是 pnpm 自己执行（`Done in 145ms using pnpm v12.23.0`）
+- 真实面板：拦截分区出现新行，开关默认开启，三个开关状态正确（接管关 / 按优先级开 / 终端 shim 关）
+
+已知边界：
+- 换管理器会换锁文件：在 pnpm 工作区里改用 nub 安装会生成 `nub.lock`、不会写进 `pnpm-lock.yaml`。dispatch 会打一行提醒，要严格保持 pnpm 锁文件就在面板里关掉该开关
+- 宿主插件页点「安装」之前，它自己的 git 连接检查（`githubConnectionTimeoutMs` 5 秒）由宿主直接跑，不经过本插件的 shim
+
 ## 0.0.5
 
 GitHub 仓库安装加速（默认开启，可关），并修掉「添加插件」弹窗的安装源与实际情况不一致。

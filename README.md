@@ -49,6 +49,8 @@ plugin_manager(action: "install_bundle", target: "<本包绝对路径或 npm 包
 - 其他（`run` / `build` / `exec` / `dlx` …）→ 原样透传
 - 未知的管理器 id → 退出码 64，绝不悄悄换一个别的管理器去装东西
 
+**安装用哪个管理器**：宿主插件安装器写死了喊 `pnpm`，所以只看「调用方点名」等于让 `priority` 永远不生效。安装类命令由 `chooseInstallManager()` 按 `priority`（默认 `nub > bun > pnpm > yarn > npm`）挑第一个「启用 + 有安装模板」的，挑不到才退回调用方点名的那个；`intercept.preferManager=false` 时完全退回旧行为。换管理器会换锁文件 —— 在 pnpm 工作区里用 nub 装会生成 `nub.lock`、不会写进 `pnpm-lock.yaml`，dispatch 会打一行提醒，要严格保持 pnpm 锁文件就关掉这个开关。
+
 **升级检测**：把「这个包管理器自己在 npm 上发的包」当成最新版本来源，按镜像源顺序问 `<registry>/<package>/latest`，第一个答上来的就用，再和本地 `--version` 比。比不过的语义说清楚：npm 上的 `nub` 是另一个库（版本号与本机 0.9.6 无关），所以 nub 标「无版本源」而不是误报可升级；Yarn 4 查的是分发包 `@yarnpkg/cli-dist`，升级交给 corepack，面板只给提示。有内置升级命令的直接给按钮（`npm install -g npm@latest` 等）。
 
 **GitHub 加速**：给人看得懂的一句话 —— 镜像只对**本插件派出去的那一次安装调用**生效，作用完即消失。
@@ -116,6 +118,7 @@ scripts/github-check.mjs            遗留块清理路径的断言（加 --net �
 scripts/registry-override-check.mjs --registry 不被吞掉、且排回退链最前
 scripts/shim-check.mjs              cmd.exe / powershell 两套壳子都验一遍
 scripts/latest-check.mjs            五个管理器的版本来源能否查到
+scripts/prefer-manager-check.mjs    安装时按 priority 挑管理器（9 项断言）
 ```
 
 运行期生成（不在仓库里）：`$DSH_HOME/pkg-manager/` 下的 `config.json`、`shim/`（壳子 + `launch.mjs` + `dispatch-target.json`）、`logs/dispatch.log`。GitHub 加速不再写任何文件，所以 `backup/` 只会留旧版本清理遗留块时的那几份。
@@ -128,6 +131,7 @@ node scripts/fallback-demo.mjs           # 多源回退：坏源失败 → 下�
 node scripts/github-scope-check.mjs      # GitHub 加速只对一次调用生效（--net 加测速）
 node scripts/github-check.mjs            # 遗留块清理路径（--net 加测速）
 node scripts/registry-override-check.mjs # 打进来的 --registry 被尊重且排最前
+node scripts/prefer-manager-check.mjs   # 安装时按 priority 挑管理器
 node scripts/latest-check.mjs            # 五个管理器的版本来源
 node scripts/shim-check.mjs              # 重新生成 shim 并两套壳子各验一遍
 ```
@@ -184,6 +188,12 @@ node scripts/shim-check.mjs              # 重新生成 shim 并两套壳子各�
 - [x] 0.0.5 接管插件安装时同步安装器的 `registry` / `fallbackRegistries` 为本插件的镜像顺序；关闭接管只清理确实由我们写进去的值
 - [x] 0.0.5 `bin/dispatch.js` 加入口守卫 + 导出 `partition` / `registriesFor`，`scripts/registry-override-check.mjs` 8 项断言；端到端 `npm install is-number --registry https://registry.npmjs.org/` 走 shim，1648ms 一次成功、没退回 npmmirror
 - [x] 0.0.5 把「读/写插件安装器安装源」的实现搬进入口 `index.js`：`lib/*.js` 的改动在「禁用→启用」重载后不生效（ESM 模块缓存），放 lib 里改完看不到效果
+- [x] 0.0.6 安装时按优先级挑包管理器：宿主插件安装器写死了喊 `pnpm`，以前 shim 收到 `pnpm` 就老实调 pnpm，`priority`（nub>bun>pnpm>yarn>npm）只在「没点名」时才有意义 —— 于是「优先用 nub」形同虚设。现在 `bin/dispatch.js` 的 `chooseInstallManager()` 按 `priority` 重挑，只挑「启用 + 有安装模板」的，拿不到才退回调用方点名的那个
+- [x] 0.0.6 新增开关 `intercept.preferManager`（默认开）与面板「安装时按优先级挑包管理器」一行；关掉立刻退回「谁调用的就用谁」
+- [x] 0.0.6 `intercept.set` 改成「只改传进来的字段」：面板每次只点一个开关，原来会把没传的两个字段重置成 `false`
+- [x] 0.0.6 端到端实测：shim `pnpm add is-odd` → 日志「按优先级用 nub 执行安装（调用方请求的是 pnpm）」→ `nub add is-odd` 走 npmmirror 695ms 成功、生成 `nub.lock`；`preferManager=false` 时仍是 pnpm（`Done in 145ms using pnpm v12.23.0`）
+- [x] 0.0.6 换管理器的代价如实提示：在 pnpm 工作区里改用 nub 安装会生成 `nub.lock`、不会写进 `pnpm-lock.yaml`，dispatch 会打一行提醒，面板与 README 都写明
+- [x] 0.0.6 `scripts/prefer-manager-check.mjs` 9 项断言（默认走 nub、关开关走 pnpm、nub→bun→pnpm→yarn 逐级回退、priority 改序生效、无安装模板的 id 被跳过）
 
 ### 待办
 
