@@ -438,11 +438,14 @@ function createHandlers(ctx) {
 
     async 'intercept.set'(args) {
       const { config } = await loadConfig()
+      // 只改传进来的那几项：面板每次只点一个开关，没传的保持原值
+      const keep = (key) => (typeof args?.[key] === 'boolean' ? args[key] : config.intercept[key])
       const next = normalizeConfig({
         ...config,
         intercept: {
-          pluginManager: Boolean(args?.pluginManager),
-          pathShim: Boolean(args?.pathShim),
+          pluginManager: keep('pluginManager'),
+          pathShim: keep('pathShim'),
+          preferManager: keep('preferManager'),
         },
       })
       const saved = await saveConfig(next)
