@@ -132,6 +132,9 @@ node scripts/fallback-demo.mjs  # 多源回退：坏源失败 → 下一个源�
 - [x] 0.0.3 界面：「已安装 · 版本号」徽标移到行尾替代「已就绪」，行尾按状态显示 检测升级 / 检测中… / 已是最新 / 升级到 x.y.z / 可升 x.y.z / 无版本源；卡片头加「检测升级」批量查询
 - [x] 0.0.3 修复：没有版本源的条目不判「检测失败」，改 `skipped` 语义显示灰字「无版本源」
 - [x] 0.0.3 纠正 0.0.2 的结论：`?v=<timestamp>` 动态 import 在 DSH 0.2.2-rc.5 上仍被模块缓存挡住（改 `lib/latest.js` 后重载返回旧逻辑，搬进入口 `index.js` 立刻生效）。现状：**入口改动重载生效，`lib/*` 改动要重启 DSH**
+- [x] 0.0.4 修复 `.ps1` shim 模板错误：原来把 `.cmd` 的内容原样塞进 `.ps1`（`@echo off`/`%*`/`exit /b`），Windows PowerShell 5.1 直接报 `Unexpected token`；改成真正的 PowerShell 模板
+- [x] 0.0.4 修复中文路径乱码：`cmd.exe` 按代码页 936、PowerShell 5.1 按 ANSI 读 shim 文件，UTF-8 的中文目录被读成 `涓汉`，node 报 `Cannot find module ...\涓汉\...\bin\dispatch.js`，插件页显示「无法获取插件信息」。改为壳子只含 ASCII + `dispatch-target.json` 存真实路径 + `launch.mjs` 用 UTF-8 读出
+- [x] 0.0.4 `scripts/shim-check.mjs`：重新生成后分别用 `cmd.exe` 与 `powershell.exe` 验 `--version` / `view chalk version` / `view --json` 干净度
 
 ### 待办
 

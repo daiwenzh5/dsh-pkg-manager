@@ -2,6 +2,19 @@
 
 版本号规则：只推进末级（`0.0.1 → 0.0.2 → …`）。升 `0.x.0` / `x.0.0` 必须由维护者主动提出。
 
+## 0.0.4
+
+修 shim 在中文路径机器上的两个硬故障 —— 开着「接管插件安装」时，插件页会报「无法获取插件信息」。
+
+修复：
+- `.ps1` shim 内容完全错误：生成时把 `.cmd` 的模板直接塞进 `.ps1`（`@echo off` / `setlocal` / `%*` / `exit /b`），Windows PowerShell 5.1 解析即 `Unexpected token ... in expression or statement`。改为真正的 PowerShell 模板：`$ErrorActionPreference = 'Stop'` → `& "<node>" "<launcher>" <id> @args` → `exit $LASTEXITCODE`
+- 中文目录被读成乱码：`cmd.exe` 按系统代码页（中文 Windows 是 936）解析 `.cmd`、Windows PowerShell 5.1 按 ANSI 解析 `.ps1`，而我们写进去的是 UTF-8 路径，于是 `个人` 变成 `涓汉`，node 报 `Cannot find module 'C:\...\涓汉\dsh-pkg-manager\bin\dispatch.js'`，插件安装器拿不到版本信息，插件页显示「无法获取插件信息」
+- 修法：**壳子里不出现任何非 ASCII 路径**。`.cmd` / `.ps1` 只写 `node 路径 + launch.mjs + 管理器 id`（都是 ASCII），真实 `dispatch.js` 路径写进 `dispatch-target.json`，由 `launch.mjs` 用 Node 以 UTF-8 读出来再 `import` —— JSON 不经过 cmd / PowerShell 的编码转换
+- `writeShims` 前置校验：shim 目录或 node 路径含非 ASCII 字符时直接返回错误，不再默默写出一个必然坏掉的壳子
+- 新增 `scripts/shim-check.mjs`：重新生成后分别用 `cmd.exe` 与 `powershell.exe`（5.1）跑 `--version` 与 `view chalk version`，并验证 `view --json` 输出仍是干净 JSON
+
+验证（本机）：`cmd /c pnpm.cmd --version` → 12.23.0、`view chalk version` → 6.0.1；`powershell -File pnpm.ps1` 同样两值；`view chalk --json` 能被 `ConvertFrom-Json` 解析（version 6.0.1）；插件页刷新后不再出现「无法获取插件信息」。
+
 ## 0.0.3
 
 包管理器行改成「右侧版本徽标 + 行尾升级控件」，并提供版本查询与一键升级。
