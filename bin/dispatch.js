@@ -11,7 +11,7 @@ import { appendFile, mkdir } from 'node:fs/promises'
 import path from 'node:path'
 import { loadConfig, configDir } from '../lib/config.js'
 import { whichCommand } from '../lib/detect.js'
-import { runWithFallback, orderedRegistries } from '../lib/runner.js'
+import { runWithFallback, orderedRegistries, hasInstallTemplate } from '../lib/runner.js'
 import { runCapture } from '../lib/exec.js'
 import { activePrefix, mirrorEnv } from '../lib/github.js'
 
@@ -130,6 +130,43 @@ async function pickManager(config, requested, env, allowed = null) {
   return null
 }
 
+/** 只试着挑这一个 id，不做优先级回退（安装时要把「换成谁」这件事说清楚）。 */
+async function pickOne(config, id, env) {
+  const manager = config.managers.find((item) => item.id === id && item.enabled)
+  if (!manager) return null
+  const location = await whichCommand(manager.command, env)
+  return location ? { manager, location } : null
+}
+
+/**
+ * 安装时该让谁干活。
+ *
+ * 背景：DSH 的插件安装器写死了喊 `pnpm`，shim 收到的也是 `pnpm`。如果老老实实按
+ * 调用方喊的名字走，配置里的 `nub > bun > pnpm > yarn > npm` 就永远只在「没点名」时生效，
+ * 「优先用 nub」形同虚设。所以这里按 priority 链重新挑：挑第一个「启用 + 有安装模板」的，
+ * 拿不到就退回调用方点名的那个。`intercept.preferManager=false` 时完全退回旧行为。
+ */
+function chooseInstallManager(config, requested) {
+  if (config?.intercept?.preferManager === false) return requested
+  const chain = [...new Set([...(config.priority ?? []), requested].filter(Boolean))]
+  for (const id of chain) {
+    const manager = config.managers.find((item) => item.id === id && item.enabled)
+    if (manager && hasInstallTemplate(id)) return id
+  }
+  return requested
+}
+
+/** 按 priority 链挑一个「真的能跑」的管理器来执行安装。 */
+async function pickInstallManager(config, requested, env) {
+  const chain = [...new Set([chooseInstallManager(config, requested), ...(config.priority ?? []), requested].filter(Boolean))]
+  for (const id of chain) {
+    if (!hasInstallTemplate(id)) continue
+    const hit = await pickOne(config, id, env)
+    if (hit) return hit
+  }
+  return null
+}
+
 async function main() {
   const [requested, ...rest] = process.argv.slice(2)
   const config = (await loadConfig()).config
@@ -193,6 +230,16 @@ async function main() {
     process.exit(result.code ?? 1)
   }
 
+  // 真正干活的管理器：默认按 priority 链挑（见 chooseInstallManager 的注释）
+  const installPick = config.intercept?.preferManager === false ? null : await pickInstallManager(config, manager.id, env)
+  const installManager = installPick?.manager ?? manager
+  const installLocation = installPick?.location ?? location
+  if (installManager.id !== manager.id) {
+    process.stderr.write(
+      `[dsh-pkg-manager] 按优先级用 ${installManager.id} 执行安装（调用方请求的是 ${manager.id}）\n`,
+    )
+  }
+
   const configured = orderedRegistries(config)
   const registries = registriesFor(configured, registryOverride)
   if (registries.length === 0) {
@@ -201,17 +248,30 @@ async function main() {
   }
 
   process.stderr.write(
-    `[dsh-pkg-manager] ${manager.id} ${verb} ${packages.join(' ')} · 镜像源顺序 ${registries
+    `[dsh-pkg-manager] ${installManager.id} ${verb} ${packages.join(' ')} · 镜像源顺序 ${registries
       .map((item) => item.name)
       .join(' → ')}${config.fallback.enabled ? '' : '（回退已关闭）'}\n`,
   )
+
+  // 换管理器会换锁文件：pnpm 工作区里用 nub 装，会多出一个 nub.lock，和 pnpm-lock.yaml 各记各的
+  if (installManager.id !== manager.id) {
+    const { existsSync } = await import('node:fs')
+    const pnpmLock = path.join(process.cwd(), 'pnpm-lock.yaml')
+    const pnpmWorkspace = path.join(process.cwd(), 'pnpm-workspace.yaml')
+    if (existsSync(pnpmLock) || existsSync(pnpmWorkspace)) {
+      process.stderr.write(
+        `[dsh-pkg-manager] 注意：当前目录是 pnpm 工作区，改用 ${installManager.id} 安装会生成它自己的锁文件，` +
+          `不会写进 pnpm-lock.yaml。要避免的话，在面板里关掉「安装时按优先级挑包管理器」。\n`,
+      )
+    }
+  }
 
   const accelerated = gitAcceleratedEnv(config, packages, env)
   if (accelerated.prefix) {
     process.stderr.write(`[dsh-pkg-manager] GitHub 加速只对本次调用生效：${accelerated.prefix}\n`)
   }
 
-  const outcome = await runWithFallback(manager, config, packages.join(' '), {
+  const outcome = await runWithFallback(installManager, config, packages.join(' '), {
     env: accelerated.env,
     extraArgs: options,
     registries,
@@ -249,4 +309,4 @@ if (invokedAsScript) {
   })
 }
 
-export { partition, registriesFor, isGitSpec, gitAcceleratedEnv }
+export { partition, registriesFor, isGitSpec, gitAcceleratedEnv, chooseInstallManager }
