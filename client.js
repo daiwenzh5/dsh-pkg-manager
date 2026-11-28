@@ -49,6 +49,10 @@ window.__ModuleLoader__.load({
 .dpm-badge[data-tone="bad"] { color: var(--dsw-alias-state-error-primary); border-color: var(--dsw-alias-state-error-primary); }
 .dpm-badge[data-tone="warn"] { color: var(--dsw-alias-state-warn-primary); border-color: var(--dsw-alias-state-warn-primary); }
 .dpm-badge[data-tone="brand"] { color: var(--dsw-alias-brand-primary); border-color: var(--dsw-alias-brand-primary); }
+.dpm-aside { display: flex; align-items: center; gap: 8px; flex-shrink: 0; margin-left: auto; }
+.dpm-hint { font-size: 11px; line-height: 1; white-space: nowrap; color: var(--dsw-alias-label-caption); }
+.dpm-hint-warn { color: var(--dsw-alias-state-warn-primary); }
+.dpm-card-head .dpm-note { flex: 1; min-width: 0; }
 .dpm-btn { appearance: none; border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); border-radius: 7px; padding: 4px 10px; font-size: 12px; cursor: pointer; white-space: nowrap; }
 .dpm-btn:hover:not(:disabled) { border-color: var(--dsw-alias-brand-primary); color: var(--dsw-alias-brand-primary); }
 .dpm-btn:disabled { opacity: .45; cursor: not-allowed; }
@@ -108,6 +112,8 @@ window.__ModuleLoader__.load({
       const [cache, setCache] = useState(null)
       const [logs, setLogs] = useState([])
       const [tests, setTests] = useState({})
+      const [latest, setLatest] = useState({})
+      const [latestBusy, setLatestBusy] = useState('')
       const [draft, setDraft] = useState({ name: '', url: '' })
       const [error, setError] = useState(null)
 
@@ -243,6 +249,59 @@ window.__ModuleLoader__.load({
           setCache(data)
         })
 
+      /** 检测单个包管理器是否有新版本。 */
+      const checkOne = async (id) => {
+        setLatestBusy(id)
+        try {
+          const result = await call('manager.latest', { id })
+          setLatest((previous) => ({ ...previous, [result.id]: result }))
+          return result
+        } catch (problem) {
+          setNotice({ tone: 'bad', text: `检测失败：${String(problem?.message ?? problem)}` })
+          return null
+        } finally {
+          setLatestBusy('')
+        }
+      }
+
+      const checkAll = (refresh = true) =>
+        run('latestAll', async () => {
+          setLatestBusy('all')
+          try {
+            const data = await call('manager.latestAll', { refresh })
+            const map = {}
+            for (const item of data.results) map[item.id] = item
+            setLatest(map)
+            const outdated = data.results.filter((item) => item.outdated)
+            setNotice({
+              tone: 'ok',
+              text:
+                outdated.length > 0
+                  ? `检测完成：${outdated.map((item) => `${item.name} → ${item.latest}`).join('，')} 可升级`
+                  : '检测完成：全部都是最新版本',
+            })
+          } finally {
+            setLatestBusy('')
+          }
+        })
+
+      const upgradeManager = (id) =>
+        run(`upgrade:${id}`, async () => {
+          const result = await call('manager.upgrade', { id })
+          setNotice({
+            tone: result.ok ? 'ok' : 'bad',
+            text: result.ok
+              ? `已升级：${(result.argv ?? []).join(' ')}（${Math.round((result.durationMs ?? 0) / 1000)}s）`
+              : `升级失败：${result.error ?? '未知错误'}${result.note ? `（${result.note}）` : ''}`,
+          })
+          if (result.ok) {
+            setState((previous) => (previous ? { ...previous, detected: result.detected } : previous))
+            setLatest({})
+            setCache(null)
+            await checkOne(id)
+          }
+        })
+
       const cleanCache = (id) =>
         run(`clean:${id}`, async () => {
           const result = await call('cache.clean', { id })
@@ -373,6 +432,79 @@ window.__ModuleLoader__.load({
         ),
       )
 
+      /** 行尾的升级控件：未安装显示下载、无版本源显示提示、已装显示检测/升级。 */
+      const upgradeControl = (manager, row) => {
+        if (!row.found) {
+          return h(
+            'button',
+            {
+              className: 'dpm-btn',
+              disabled: busy !== '',
+              title: manager.install?.note || '',
+              onClick: () => void installManager(manager.id),
+            },
+            '下载安装',
+          )
+        }
+        const info = latest[manager.id]
+        const probing = latestBusy === manager.id
+        if (latestBusy === 'all' || probing) return h('span', { className: 'dpm-hint' }, '检测中…')
+        if (!info) {
+          if (!manager.versionSource?.package) {
+            return h(
+              'span',
+              { className: 'dpm-hint', title: manager.upgrade?.note || '' },
+              '无版本源',
+            )
+          }
+          return h(
+            'button',
+            {
+              className: 'dpm-btn',
+              disabled: busy !== '',
+              title: '去镜像源查这个包管理器的最新版本',
+              onClick: () => void checkOne(manager.id),
+            },
+            '检测升级',
+          )
+        }
+        if (info.skipped) {
+          return h(
+            'span',
+            { className: 'dpm-hint', title: manager.upgrade?.note || '' },
+            '无版本源',
+          )
+        }
+        if (info.error) {
+          return h('span', { className: 'dpm-hint dpm-hint-warn', title: info.error }, '检测失败')
+        }
+        if (!info.outdated) {
+          return h(
+            'span',
+            { className: 'dpm-hint', title: `来自 ${info.registryName ?? ''}` },
+            '已是最新',
+          )
+        }
+        if (info.upgradable) {
+          return h(
+            'button',
+            {
+              className: 'dpm-btn',
+              'data-kind': 'primary',
+              disabled: busy !== '',
+              title: `升级到 ${info.latest}：${(manager.upgrade?.command ?? []).join(' ')}`,
+              onClick: () => void upgradeManager(manager.id),
+            },
+            `升级到 ${info.latest}`,
+          )
+        }
+        return h(
+          'span',
+          { className: 'dpm-hint dpm-hint-warn', title: manager.upgrade?.note || '' },
+          `可升 ${info.latest}`,
+        )
+      }
+
       const managersTab = h(
         'div',
         { className: 'dpm-card' },
@@ -384,6 +516,15 @@ window.__ModuleLoader__.load({
             'span',
             { className: 'dpm-note' },
             `探测优先级：${config.priority.join(' > ')}（本地都存在时取靠前的）`,
+          ),
+          h(
+            'button',
+            {
+              className: 'dpm-btn',
+              disabled: busy !== '' || latestBusy !== '',
+              onClick: () => void checkAll(true),
+            },
+            latestBusy === 'all' ? '检测中…' : '检测升级',
           ),
         ),
         h(
@@ -407,9 +548,6 @@ window.__ModuleLoader__.load({
                   'div',
                   { className: 'dpm-inline' },
                   h('span', { className: 'dpm-name' }, manager.name),
-                  row.found
-                    ? h(Badge, { tone: 'ok' }, `已安装${row.version ? ` · ${row.version}` : ''}`)
-                    : h(Badge, { tone: 'bad' }, '未安装'),
                   isPreferred ? h(Badge, { tone: 'brand' }, '当前首选') : null,
                   manager.enabled ? null : h(Badge, null, '已停用'),
                 ),
@@ -420,14 +558,12 @@ window.__ModuleLoader__.load({
                 ),
               ),
               h(
-                'button',
-                {
-                  className: 'dpm-btn',
-                  disabled: busy !== '' || row.found,
-                  title: manager.install?.note || '',
-                  onClick: () => void installManager(manager.id),
-                },
-                row.found ? '已就绪' : '下载安装',
+                'div',
+                { className: 'dpm-aside' },
+                row.found
+                  ? h(Badge, { tone: 'ok' }, `已安装${row.version ? ` · ${row.version}` : ''}`)
+                  : h(Badge, { tone: 'bad' }, '未安装'),
+                upgradeControl(manager, row),
               ),
             )
           }),
