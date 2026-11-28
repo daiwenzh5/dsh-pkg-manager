@@ -1,0 +1,54 @@
+{
+  "name": "dsh-pkg-manager",
+  "version": "0.0.2",
+  "private": false,
+  "type": "module",
+  "description": "DSH 包管理器中枢：接管插件安装命令，多包管理器（nub/bun/pnpm/yarn/npm）、多镜像源排序启停与失败逐个回退，附带缓存统计与清理。",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "lib",
+    "locale",
+    "icon.svg",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "docs"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "package-manager",
+    "registry",
+    "npm",
+    "pnpm",
+    "bun",
+    "yarn",
+    "nub"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": []
+    }
+  },
+  "engines": {
+    "dsh": ">=0.2.0-rc.2"
+  },
+  "license": "MIT"
+}

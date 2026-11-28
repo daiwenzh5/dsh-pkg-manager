@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Package Manager",
+    "description": "One place for the local nub / bun / pnpm / yarn / npm: detection, registry ordering, cache cleanup, and optional takeover of DSH install commands and terminal commands.",
+    "detail": "Manage it under Settings → Plugins → Package Manager. Configure several package managers and several registries; registries can be enabled, disabled and reordered, and a failed install falls back to the next registry in order (switchable). The cache page measures and clears each manager's cache. The interception page can take over the command behind DSH's Install button and generate a PATH shim so bare terminal commands use the same fallback."
+  }
+}

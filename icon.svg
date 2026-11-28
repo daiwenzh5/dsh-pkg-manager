@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Package manager">
+  <defs>
+    <linearGradient id="dpm-face" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4C7DF0"/>
+      <stop offset="1" stop-color="#2B4ED8"/>
+    </linearGradient>
+  </defs>
+  <path d="M32 6 58 20v24L32 58 6 44V20Z" fill="url(#dpm-face)"/>
+  <path d="M32 6 58 20 32 34 6 20Z" fill="#7EA1FF"/>
+  <path d="M32 34v24L6 44V20Z" fill="#2440B8" opacity="0.55"/>
+  <path d="M24 27v13l8 4.5 8-4.5V27" fill="none" stroke="#FFFFFF" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M24 27l8 4.5 8-4.5" fill="none" stroke="#FFFFFF" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

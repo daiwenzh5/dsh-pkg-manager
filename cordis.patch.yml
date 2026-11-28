@@ -1,0 +1,7 @@
+# dsh-pkg-manager bundle 层：插入包管理器中枢插件条目。
+# 由 `dsh plugin --profile <name> add dsh-pkg-manager` 自动装配（包声明 dsh.bundle.patch），
+# 无需手动编辑文件；`dsh plugin remove` 时自动移除。
+- insert:
+    - id: dsh-pkg-manager
+      name: 'dsh-pkg-manager'
+      config: {}
