@@ -13,6 +13,7 @@ import { loadConfig, configDir } from '../lib/config.js'
 import { whichCommand } from '../lib/detect.js'
 import { runWithFallback, orderedRegistries } from '../lib/runner.js'
 import { runCapture } from '../lib/exec.js'
+import { activePrefix, mirrorEnv } from '../lib/github.js'
 
 const INSTALL_VERBS = new Set(['add', 'install', 'i', 'ci', 'a'])
 const PASSTHROUGH_VERBS = new Set(['view', 'info', 'show', 'outdated', 'list', 'ls', 'why', 'explain'])
@@ -27,21 +28,79 @@ function splitArgs(argv) {
   }
 }
 
-/** 把「包名 + 选项」分开：选项保留，registry 覆盖掉（要用我们自己的镜像源）。 */
+/**
+ * 把「包名 + 选项」分开，并单独拎出调用方显式指定的 registry。
+ *
+ * 为什么不能直接丢掉 --registry：「添加插件」弹窗里那个「安装源」下拉写的就是
+ * `--registry <url>`，以前这里把它吞了，导致界面说「默认安装源 registry.npmjs.org」、
+ * 实际仍先试 npmmirror。现在显式指定的一律排到最前面，其余源仍作回退。
+ */
 function partition(args) {
   const packages = []
   const options = []
+  let registryOverride = null
   for (let i = 0; i < args.length; i += 1) {
     const item = args[i]
-    if (item.startsWith('--registry') || item.startsWith('-registry')) {
-      // 丢掉调用方自带的 registry，改用本插件配置的顺序
-      if (!item.includes('=')) i += 1
+    const inline = /^--?registry=(.+)$/i.exec(item)
+    if (inline) {
+      registryOverride = inline[1].trim() || null
+      continue
+    }
+    if (/^--?registry$/i.test(item)) {
+      const value = args[i + 1]
+      if (value && !value.startsWith('-')) {
+        registryOverride = value.trim() || null
+        i += 1
+      }
       continue
     }
     if (item.startsWith('-')) options.push(item)
     else packages.push(item)
   }
-  return { packages, options }
+  return { packages, options, registryOverride }
+}
+
+/**
+ * 组装本轮要尝试的镜像源：调用方显式点名的源排最前（去重），其余按配置顺序继续回退。
+ */
+function registriesFor(configured, registryOverride) {
+  if (!registryOverride) return configured
+  return [
+    { id: 'override', name: `调用方指定 ${registryOverride}`, url: registryOverride },
+    ...configured.filter((item) => item.url !== registryOverride),
+  ]
+}
+
+/**
+ * 判断这次要装的是不是一个 git 地址（GitHub / 任意 git 仓库），而不是 npm 包名。
+ *
+ * GitHub 安装走的是 `pnpm add github:owner/repo`，pnpm 内部再调 git clone，
+ * 所以加速只能靠 git 的 url 改写；npm 包名则完全不受影响。
+ */
+function isGitSpec(spec) {
+  const value = String(spec ?? '').trim()
+  if (value === '') return false
+  return (
+    /^(?:github|gitlab|bitbucket|gist):/i.test(value) ||
+    /^git\+/i.test(value) ||
+    /^git@/i.test(value) ||
+    /^ssh:\/\//i.test(value) ||
+    /^https?:\/\//i.test(value)
+  )
+}
+
+/**
+ * 只为「本次安装 git 地址」准备环境变量：临时注入 `url.<mirror>.insteadOf`。
+ *
+ * 刻意不写 `~/.gitconfig`：那是全局的，会连用户自己 `git push` 的地址一起改写。
+ * 这里用的是 git 的 `GIT_CONFIG_*` 环境变量，只影响本次 pnpm 及其 git 子进程。
+ */
+function gitAcceleratedEnv(config, packages, env) {
+  const hasGit = packages.some(isGitSpec)
+  if (!hasGit) return { env, prefix: null }
+  const prefix = activePrefix(config?.github ?? config)
+  if (!prefix) return { env, prefix: null }
+  return { env: mirrorEnv(prefix, env), prefix }
 }
 
 async function log(line) {
@@ -126,7 +185,7 @@ async function main() {
   }
 
   // 安装类：走多镜像源逐个回退
-  const { packages, options } = partition(after)
+  const { packages, options, registryOverride } = partition(after)
   if (packages.length === 0) {
     const result = await runCapture([location, ...rest], { env, timeoutMs: 600000 })
     process.stdout.write(result.stdout ? `${result.stdout}\n` : '')
@@ -134,7 +193,8 @@ async function main() {
     process.exit(result.code ?? 1)
   }
 
-  const registries = orderedRegistries(config)
+  const configured = orderedRegistries(config)
+  const registries = registriesFor(configured, registryOverride)
   if (registries.length === 0) {
     process.stderr.write('[dsh-pkg-manager] 没有启用的镜像源，无法安装。\n')
     process.exit(1)
@@ -146,9 +206,15 @@ async function main() {
       .join(' → ')}${config.fallback.enabled ? '' : '（回退已关闭）'}\n`,
   )
 
+  const accelerated = gitAcceleratedEnv(config, packages, env)
+  if (accelerated.prefix) {
+    process.stderr.write(`[dsh-pkg-manager] GitHub 加速只对本次调用生效：${accelerated.prefix}\n`)
+  }
+
   const outcome = await runWithFallback(manager, config, packages.join(' '), {
-    env,
+    env: accelerated.env,
     extraArgs: options,
+    registries,
     onAttempt: (record) => {
       // 进度只写 stderr：stdout 留给包管理器
       process.stderr.write(
@@ -174,7 +240,13 @@ async function main() {
   process.exit(1)
 }
 
-main().catch((error) => {
-  process.stderr.write(`[dsh-pkg-manager] 分发器异常：${error?.stack ?? error}\n`)
-  process.exit(1)
-})
+/** 只有真的被当作脚本跑（shim → launch.mjs → 本文件）时才执行；被测试 import 时只导出纯函数。 */
+const invokedAsScript = typeof process.argv[1] === 'string' && /dispatch\.m?js$/i.test(process.argv[1])
+if (invokedAsScript) {
+  main().catch((error) => {
+    process.stderr.write(`[dsh-pkg-manager] 分发器异常：${error?.stack ?? error}\n`)
+    process.exit(1)
+  })
+}
+
+export { partition, registriesFor, isGitSpec, gitAcceleratedEnv }
