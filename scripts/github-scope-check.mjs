@@ -64,8 +64,12 @@ check('https 仓库地址注入', gitAcceleratedEnv(config, ['https://github.com
 check('关闭加速时不注入', gitAcceleratedEnv({ github: { ...githubState, enabled: false } }, ['github:a/b'], process.env).prefix === null)
 check('isGitSpec 不把版本号当 git', isGitSpec('react@18.2.0') === false)
 
-// ⑤ activePrefix：active 优先，否则取启用列表第一个；停用返回 null
-check('activePrefix 取 active', activePrefix({ ...githubDefaults(), active: PREFIX }) === PREFIX)
+// ⑤ activePrefix：第一个启用的源就是默认（顺序即优先级）；旧版的 active 字段不再参与；停用返回 null
+check('activePrefix 取第一个启用源', activePrefix({ ...githubDefaults(), active: PREFIX }) === PREFIX)
+check(
+  'activePrefix 忽略旧版的 active（第二个源不会因为 active 变成默认）',
+  activePrefix({ ...githubDefaults(), active: 'https://gh-proxy.com/' }) === 'https://ghfast.top/',
+)
 check('activePrefix 默认取第一个', activePrefix(githubDefaults()) === 'https://ghfast.top/')
 check('activePrefix 关闭时为 null', activePrefix({ ...githubDefaults(), enabled: false }) === null)
 const disabled = normalizeGithub({
