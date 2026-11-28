@@ -12,7 +12,7 @@ import path from 'node:path'
 const MODULE_REV = String(Date.now())
 const lib = (file) => import(`./lib/${file}.js?v=${MODULE_REV}`)
 
-const [{ configDir, loadConfig, saveConfig, normalizeConfig }, { detectAll, platformInfo }, { cacheStatsAll, cleanCache, formatBytes }, { runWithFallback, orderedRegistries, buildInstallArgv }, { runShell }, interceptLib] =
+const [{ configDir, loadConfig, saveConfig, normalizeConfig }, { detectAll, platformInfo }, { cacheStatsAll, cleanCache, formatBytes }, { runWithFallback, orderedRegistries, buildInstallArgv }, { runShell, runCapture }, interceptLib, latestLib] =
   await Promise.all([
     lib('config'),
     lib('detect'),
@@ -20,6 +20,7 @@ const [{ configDir, loadConfig, saveConfig, normalizeConfig }, { detectAll, plat
     lib('runner'),
     lib('exec'),
     lib('intercept'),
+    lib('latest'),
   ])
 
 const {
@@ -30,6 +31,34 @@ const {
   writeShims,
 } = interceptLib
 
+const { checkLatest } = latestLib
+
+/**
+ * 升级检测的统一入口。
+ * 没有版本源的包管理器（例如 nub：npm 上的 `nub` 是另一个库、版本号毫无关系）
+ * 压根不去问镜像源，直接标 skipped —— 面板显示成灰字「无版本源」，不当成检测失败。
+ */
+async function latestOf(manager, row, config) {
+  if (!manager.versionSource?.package) {
+    return {
+      id: manager.id,
+      name: manager.name,
+      current: row?.version ?? null,
+      latest: null,
+      outdated: false,
+      registryId: null,
+      registryName: null,
+      upgradable: false,
+      upgradeHint: manager.upgrade?.note ?? '',
+      checkedAt: new Date().toISOString(),
+      skipped: true,
+      reason: '没有可用的版本来源',
+      error: null,
+    }
+  }
+  return await checkLatest(manager, row, config, { timeoutMs: 8000 })
+}
+
 export const name = 'dsh-pkg-manager'
 // 只强制依赖 connection（HTTP 路由挂它）。configEditor 用 ctx.get 软取：
 // 写 inject: { required, optional } 的旧形状在部分版本会被当成服务名遍历，
@@ -39,9 +68,13 @@ export const inject = ['connection']
 const ROUTE_PATH = '/api/pkg-manager'
 const CACHE_SNAPSHOT_TTL_MS = 5 * 60 * 1000
 const DETECT_SNAPSHOT_TTL_MS = 60 * 1000
+const LATEST_SNAPSHOT_TTL_MS = 5 * 60 * 1000
 
 /** 缓存统计的内存快照：见 cache.stats 的注释。 */
 let cacheSnapshot = null
+
+/** 升级检测结果快照（id → 结果）：切 tab 不用每次都去问镜像源。 */
+let latestSnapshot = null
 
 /**
  * 探测结果的内存快照：一轮探测要跑 5 次 `<pm> --version`（本机 1.5~4s），
@@ -176,6 +209,8 @@ function createHandlers(ctx) {
       const result = await runShell(command, { env, timeoutMs: 600000 })
       // 装完立刻重新探测，面板直接看到结果
       const detected = await detectCached(config, true)
+      // 版本可能变了，升级检测结果作废
+      latestSnapshot = null
       return {
         ok: result.code === 0 && !result.timedOut,
         command,
@@ -184,6 +219,60 @@ function createHandlers(ctx) {
         output: [result.stdout, result.stderr].filter(Boolean).join('\n').slice(-4000),
         error: result.code === 0 ? null : result.error ?? `退出码 ${result.code}`,
         detected,
+      }
+    },
+
+    async 'manager.latest'(args) {
+      const { config } = await loadConfig()
+      const manager = config.managers.find((item) => item.id === args?.id)
+      if (!manager) return { ok: false, error: `没有这个包管理器：${args?.id}` }
+      const detected = await detectCached(config)
+      const row = detected.managers.find((item) => item.id === manager.id)
+      return await latestOf(manager, row, config)
+    },
+
+    async 'manager.latestAll'(args) {
+      const refresh = args?.refresh === true
+      if (!refresh && latestSnapshot && Date.now() - latestSnapshot.at < LATEST_SNAPSHOT_TTL_MS) {
+        return { results: latestSnapshot.value, cached: true, cachedAgeMs: Date.now() - latestSnapshot.at }
+      }
+      const { config } = await loadConfig()
+      const detected = await detectCached(config)
+      const results = await Promise.all(
+        config.managers.map((manager) => {
+          const row = detected.managers.find((item) => item.id === manager.id)
+          return latestOf(manager, row, config)
+        }),
+      )
+      latestSnapshot = { at: Date.now(), value: results }
+      return { results, cached: false }
+    },
+
+    async 'manager.upgrade'(args) {
+      const { config } = await loadConfig()
+      const manager = config.managers.find((item) => item.id === args?.id)
+      if (!manager) return { ok: false, error: `没有这个包管理器：${args?.id}` }
+      const command = Array.isArray(manager.upgrade?.command) ? manager.upgrade.command : []
+      if (command.length === 0) {
+        return { ok: false, error: '该包管理器没有内置升级命令', note: manager.upgrade?.note ?? '' }
+      }
+      const detected = await detectCached(config, true)
+      const row = detected.managers.find((item) => item.id === manager.id)
+      if (!row?.found) return { ok: false, error: '该包管理器未安装，先安装再升级' }
+      const result = await runCapture(command, { env, timeoutMs: 600000 })
+      // 升级改了全局装的东西：探测、版本检测、缓存统计的快照全部作废
+      const refreshed = await detectCached(config, true)
+      latestSnapshot = null
+      cacheSnapshot = null
+      return {
+        ok: result.code === 0 && !result.timedOut,
+        argv: result.argv,
+        code: result.code,
+        timedOut: result.timedOut,
+        durationMs: result.durationMs,
+        output: [result.stdout, result.stderr].filter(Boolean).join('\n').slice(-4000),
+        error: result.code === 0 ? null : result.error ?? `退出码 ${result.code}`,
+        detected: refreshed,
       }
     },
 
