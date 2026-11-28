@@ -12,7 +12,7 @@ import path from 'node:path'
 const MODULE_REV = String(Date.now())
 const lib = (file) => import(`./lib/${file}.js?v=${MODULE_REV}`)
 
-const [{ configDir, loadConfig, saveConfig, normalizeConfig }, { detectAll, platformInfo }, { cacheStatsAll, cleanCache, formatBytes }, { runWithFallback, orderedRegistries, buildInstallArgv }, { runShell, runCapture }, interceptLib, latestLib] =
+const [{ configDir, loadConfig, saveConfig, normalizeConfig }, { detectAll, platformInfo }, { cacheStatsAll, cleanCache, formatBytes }, { runWithFallback, orderedRegistries, buildInstallArgv }, { runShell, runCapture }, interceptLib, latestLib, githubLib] =
   await Promise.all([
     lib('config'),
     lib('detect'),
@@ -21,6 +21,7 @@ const [{ configDir, loadConfig, saveConfig, normalizeConfig }, { detectAll, plat
     lib('exec'),
     lib('intercept'),
     lib('latest'),
+    lib('github'),
   ])
 
 const {
@@ -32,6 +33,86 @@ const {
 } = interceptLib
 
 const { checkLatest } = latestLib
+
+const { applyMirror, clearMirror, githubStatus, testMirrors } = githubLib
+
+/**
+ * 为什么「读/写插件安装器的安装源」写在本入口模块里、而不是 lib/intercept.js：
+ * 宿主重载插件只会重新执行入口模块，lib/*.js 会命中 ESM 模块缓存（实测连 ?v= 查询串都挡不住），
+ * 放在 lib 里的改动必须重启整个 DSH 才生效。这两件事要在「改完就重载」的节奏里可用，只能放这里。
+ */
+function configEditorOf(ctx) {
+  try {
+    return ctx.get('configEditor') ?? null
+  } catch {
+    return null
+  }
+}
+
+/** Loader 的 fiber 条目没有 name 字段，只能按 id 认插件安装器。 */
+function pluginManagerEntryOf(editor) {
+  const entries = editor.entries()
+  for (const id of ['include:plugin-manager', 'plugin-manager']) {
+    const hit = entries.find((entry) => entry?.id === id)
+    if (hit) return hit
+  }
+  return entries.find((entry) => typeof entry?.id === 'string' && entry.id.endsWith(':plugin-manager')) ?? null
+}
+
+/** 读插件安装器当前的安装源（「添加插件」弹窗里那个下拉写的值）。 */
+function readPluginManagerRegistries(ctx) {
+  const editor = configEditorOf(ctx)
+  if (!editor) return null
+  const entry = pluginManagerEntryOf(editor)
+  if (!entry) return null
+  const layers = editor.configuration().find((item) => item.entry === entry)
+  const merged = { ...(layers?.inherited ?? {}), ...(layers?.override ?? {}) }
+  return {
+    registry: typeof merged.registry === 'string' && merged.registry !== '' ? merged.registry : null,
+    fallbackRegistries: Array.isArray(merged.fallbackRegistries) ? merged.fallbackRegistries.map(String) : [],
+  }
+}
+
+/**
+ * 把弹窗里的安装源同步成本插件的镜像源顺序（不然后者说一套做一套）。
+ * 关闭接管时只清理「确实是我们写进去的」那些键，用户自己配过的不动。
+ */
+async function syncPluginManagerRegistries(ctx, config, enabled) {
+  const editor = configEditorOf(ctx)
+  if (!editor) return { ok: false, error: '当前宿主没有 configEditor 服务' }
+  const entry = pluginManagerEntryOf(editor)
+  if (!entry) return { ok: false, error: '没有找到插件安装器的配置条目' }
+
+  const urls = orderedRegistries(config).map((item) => item.url)
+  const current = readPluginManagerRegistries(ctx)
+  const owned = new Set(urls)
+
+  if (!enabled) {
+    const touched =
+      (current?.registry && owned.has(current.registry)) ||
+      (current?.fallbackRegistries ?? []).some((url) => owned.has(url))
+    if (!touched) return { ok: true, changed: false, registry: current?.registry ?? null }
+    await editor.edit(entry, (value) => {
+      const next = { ...value }
+      delete next.registry
+      delete next.fallbackRegistries
+      return next
+    })
+    return { ok: true, changed: true, registry: null, fallbackRegistries: [] }
+  }
+
+  if (urls.length === 0) return { ok: false, error: '没有启用的镜像源，无法同步安装源' }
+  const registry = urls[0]
+  const fallbackRegistries = urls.slice(1)
+  const same =
+    current?.registry === registry &&
+    current.fallbackRegistries.length === fallbackRegistries.length &&
+    current.fallbackRegistries.every((url, index) => url === fallbackRegistries[index])
+  if (same) return { ok: true, changed: false, registry, fallbackRegistries }
+
+  await editor.edit(entry, (value) => ({ ...value, registry, fallbackRegistries }))
+  return { ok: true, changed: true, registry, fallbackRegistries }
+}
 
 /**
  * 升级检测的统一入口。
@@ -158,14 +239,50 @@ function createHandlers(ctx) {
   const snapshot = async (config) => {
     // 面板上的「重新检测」要看到最新结果，所以这里强制重探。
     const detected = await detectCached(config, true)
+    let github = null
+    try {
+      github = await githubStatus(config.github, env)
+    } catch (error) {
+      github = { error: String(error?.message ?? error) }
+    }
     return {
       config,
       detected,
       platform: platformInfo(),
       registries: registrySummary(config),
       pnpmCommand: readPluginManagerPnpmCommand(ctx),
+      pluginRegistries: readPluginManagerRegistries(ctx),
+      github,
       shim: { dir: shimDir(), node: await resolveNodeForShim(env) },
     }
+  }
+
+  /**
+   * 保存配置后的副作用，全在一个地方，免得三个入口各写一份：
+   * 拦截（shim + pnpmCommand + 安装源同步）与 GitHub 加速（只清理旧版遗留的 gitconfig 块）。
+   */
+  const applyEffects = async (next) => {
+    const effects = {}
+    if (next.intercept.pluginManager) {
+      effects.shim = await writeShims(next, env)
+      effects.pluginManager = await applyPluginManagerIntercept(ctx, next, true, env)
+      effects.pluginRegistries = await syncPluginManagerRegistries(ctx, next, true)
+    } else {
+      const current = readPluginManagerPnpmCommand(ctx)
+      if (typeof current === 'string' && current.includes(shimDir())) {
+        effects.pluginManager = await applyPluginManagerIntercept(ctx, next, false, env)
+      }
+      effects.pluginRegistries = await syncPluginManagerRegistries(ctx, next, false)
+    }
+    try {
+      // GitHub 加速不再写用户 gitconfig，只在 dispatch 调 git 时用环境变量临时注入。
+      // 这里只负责把旧版本留下的镜像块清掉（装过 0.0.5 之前版本的用户会有）。
+      const legacy = (await githubStatus(next.github, env)).legacyBlock
+      effects.github = legacy ? await clearMirror(env) : { ok: true, removed: false, unchanged: true }
+    } catch (error) {
+      effects.github = { ok: false, error: String(error?.message ?? error) }
+    }
+    return effects
   }
 
   return {
@@ -180,17 +297,9 @@ function createHandlers(ctx) {
       // 配置可能改了命令路径/优先级，探测结果和缓存快照都要作废。
       detectSnapshot = null
       cacheSnapshot = null
-      // 拦截开关随保存即时生效（改 plugin-manager Config 会走 Loader 的常规生命周期）
-      if (next.intercept.pluginManager) {
-        await writeShims(next, env)
-        await applyPluginManagerIntercept(ctx, next, true, env)
-      } else {
-        const current = readPluginManagerPnpmCommand(ctx)
-        if (typeof current === 'string' && current.includes(shimDir())) {
-          await applyPluginManagerIntercept(ctx, next, false, env)
-        }
-      }
-      return await snapshot(next)
+      // 拦截开关、镜像源顺序、GitHub 加速随保存即时生效
+      const effects = await applyEffects(next)
+      return { ...(await snapshot(next)), effects }
     },
 
     async 'detect'() {
@@ -339,13 +448,91 @@ function createHandlers(ctx) {
       const saved = await saveConfig(next)
       const written = await writeShims(saved, env)
       const applied = await applyPluginManagerIntercept(ctx, saved, saved.intercept.pluginManager, env)
+      // 「添加插件」弹窗里的安装源也要跟着走，否则界面说一套、实际先试另一套。
+      const sync = await syncPluginManagerRegistries(ctx, saved, saved.intercept.pluginManager)
       return {
-        ok: written.ok && applied.ok,
+        ok: written.ok && applied.ok && (sync.ok !== false),
         config: saved,
         shim: written,
         pluginManagerCommand: applied.pnpmCommand ?? null,
-        error: applied.error ?? written.error ?? null,
+        pluginRegistries: sync.ok === false ? null : { registry: sync.registry ?? null, fallbackRegistries: sync.fallbackRegistries ?? [] },
+        registriesSync: sync,
+        error: applied.error ?? sync.error ?? written.error ?? null,
       }
+    },
+
+    async 'github.status'() {
+      const { config } = await loadConfig()
+      return await githubStatus(config.github, env)
+    },
+
+    /** 测速所有启用的镜像，把耗时回写到配置里（面板显示「上次 1.5s」）。 */
+    async 'github.test'() {
+      const { config } = await loadConfig()
+      const results = await testMirrors(config.github, env)
+      const byId = new Map(results.map((row) => [row.id, row]))
+      const mirrors = config.github.mirrors.map((item) => {
+        const hit = byId.get(item.id)
+        return hit ? { ...item, lastMs: hit.durationMs, lastOk: hit.ok, lastError: hit.ok ? null : hit.error } : item
+      })
+      const saved = await saveConfig(
+        normalizeConfig({
+          ...config,
+          github: { ...config.github, mirrors, lastTestedAt: new Date().toISOString() },
+        }),
+      )
+      return { results, github: await githubStatus(saved.github, env) }
+    },
+
+    /**
+     * 存镜像列表 / 开关 / 自动测速。
+     *
+     * 这里**不写任何文件**：加速走的是 `dispatch` 调 git 时的环境变量注入，
+     * 用户自己的 `~/.gitconfig` 与 `git push` 不受影响。
+     */
+    async 'github.set'(args) {
+      const { config } = await loadConfig()
+      const patch = {}
+      if (typeof args?.enabled === 'boolean') patch.enabled = args.enabled
+      if (typeof args?.autoTest === 'boolean') patch.autoTest = args.autoTest
+      if (Array.isArray(args?.mirrors)) patch.mirrors = args.mirrors
+      let saved = await saveConfig(normalizeConfig({ ...config, github: { ...config.github, ...patch } }))
+      let outcome
+      if (saved.github.enabled) {
+        outcome = await applyMirror(saved.github, env)
+        if (outcome.ok && outcome.prefix && outcome.prefix !== saved.github.active) {
+          saved = await saveConfig(normalizeConfig({ ...saved, github: { ...saved.github, active: outcome.prefix } }))
+        }
+      } else {
+        outcome = { ok: true, disabled: true }
+        if (saved.github.active !== null) {
+          saved = await saveConfig(normalizeConfig({ ...saved, github: { ...saved.github, active: null } }))
+        }
+      }
+      const legacy = await clearMirror(env)
+      return { ok: Boolean(outcome?.ok), applied: outcome, legacy, github: await githubStatus(saved.github, env) }
+    },
+
+    /** 指定某个镜像立刻生效（面板行上的「用这个」）。 */
+    async 'github.apply'(args) {
+      const { config } = await loadConfig()
+      const outcome = await applyMirror(config.github, env, {
+        mirrorId: typeof args?.mirrorId === 'string' && args.mirrorId !== '' ? args.mirrorId : undefined,
+        autoTest: args?.autoTest === true,
+      })
+      if (!outcome.ok) return { ...outcome, github: await githubStatus(config.github, env) }
+      const saved = await saveConfig(
+        normalizeConfig({
+          ...config,
+          github: {
+            ...config.github,
+            enabled: true,
+            active: outcome.prefix,
+            lastTestedAt: outcome.tested ? new Date().toISOString() : config.github.lastTestedAt,
+          },
+        }),
+      )
+      return { ...outcome, github: await githubStatus(saved.github, env) }
     },
 
     async 'shims.regenerate'() {
@@ -445,24 +632,33 @@ export function apply(ctx, config) {
     }
   }, 'pkg-manager: route')
 
-  // 启动时如果接管开着，补一次 shim + 改写，避免 profile 升级后 shim 路径失效
+  // 启动时补齐两侧状态：
+  // ① 接管开着就补一次 shim + 改写（profile 升级后 shim 路径可能失效）
+  // ② GitHub 加速只清理旧版本写进 gitconfig 的遗留块（现在改为子进程环境变量注入，不碰文件）
   ctx.effect(() => {
     let cancelled = false
     void (async () => {
       const { config: current } = await loadConfig()
       if (cancelled) return
-      if (!current.intercept.pluginManager) return
+      if (current.intercept.pluginManager) {
+        try {
+          await writeShims(current, process.env)
+          await applyPluginManagerIntercept(ctx, current, true, process.env)
+          await syncPluginManagerRegistries(ctx, current, true)
+        } catch {
+          // 启动阶段失败不阻塞插件加载，面板里能看到状态
+        }
+      }
       try {
-        await writeShims(current, process.env)
-        await applyPluginManagerIntercept(ctx, current, true, process.env)
+        if (!cancelled) await clearMirror(process.env)
       } catch {
-        // 启动阶段失败不阻塞插件加载，面板里能看到状态
+        // 同上：失败留给面板提示，不影响插件加载
       }
     })()
     return () => {
       cancelled = true
     }
-  }, 'pkg-manager: intercept bootstrap')
+  }, 'pkg-manager: bootstrap')
 
   void config
 }
