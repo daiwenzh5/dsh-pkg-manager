@@ -115,6 +115,7 @@ window.__ModuleLoader__.load({
       const [latest, setLatest] = useState({})
       const [latestBusy, setLatestBusy] = useState('')
       const [draft, setDraft] = useState({ name: '', url: '' })
+      const [ghDraft, setGhDraft] = useState({ name: '', prefix: '' })
       const [error, setError] = useState(null)
 
       const config = state?.config ?? null
@@ -248,6 +249,91 @@ window.__ModuleLoader__.load({
           const data = await call('cache.stats', { refresh })
           setCache(data)
         })
+
+      /** GitHub 加速：状态统一从 Host 回包里取（它读的是真实 gitconfig）。 */
+      const applyGithubResult = (result) => {
+        if (result?.github) setState((previous) => (previous ? { ...previous, github: result.github } : previous))
+      }
+
+      const saveGithub = (patch, successText) =>
+        run('github', async () => {
+          const result = await call('github.set', patch)
+          applyGithubResult(result)
+          if (result.ok) {
+            setNotice({ tone: 'ok', text: successText ?? `已应用：${result.applied?.mirrorName ?? 'GitHub 加速'}` })
+          } else {
+            setNotice({ tone: 'bad', text: result.applied?.error ?? '应用 GitHub 加速失败' })
+          }
+        })
+
+      const applyGithubMirror = (id) =>
+        run('github', async () => {
+          const result = await call('github.apply', { mirrorId: id })
+          applyGithubResult(result)
+          setNotice(
+            result.ok
+              ? { tone: 'ok', text: `已切换到 ${result.mirrorName}` }
+              : { tone: 'bad', text: result.error ?? '切换失败' },
+          )
+        })
+
+      const testGithubMirrors = () =>
+        run('github', async () => {
+          const result = await call('github.test')
+          applyGithubResult(result)
+          const okRows = (result.results ?? []).filter((row) => row.ok)
+          setNotice({
+            tone: okRows.length > 0 ? 'ok' : 'bad',
+            text:
+              okRows.length > 0
+                ? `加速源测速：${okRows.length}/${result.results.length} 可用，最快 ${okRows[0].name}（${okRows[0].durationMs}ms）`
+                : '加速源全部不可用，检查网络或换一个镜像',
+          })
+        })
+
+      const patchGithubMirror = (id, change) => {
+        const mirrors = (state?.github?.mirrors ?? config.github.mirrors).map((item) =>
+          item.id === id ? { ...item, ...change } : item,
+        )
+        return saveGithub({ mirrors })
+      }
+
+      const moveGithubMirror = (id, direction) => {
+        const list = [...(state?.github?.mirrors ?? config.github.mirrors)].sort((a, b) => a.order - b.order)
+        const index = list.findIndex((item) => item.id === id)
+        const target = index + direction
+        if (index === -1 || target < 0 || target >= list.length) return
+        const [item] = list.splice(index, 1)
+        list.splice(target, 0, item)
+        list.forEach((row, position) => {
+          row.order = (position + 1) * 10
+        })
+        return saveGithub({ mirrors: list })
+      }
+
+      const addGithubMirror = () => {
+        const prefix = ghDraft.prefix.trim()
+        if (!/^https?:\/\/.+\/$/.test(prefix)) {
+          setNotice({ tone: 'bad', text: '加速源前缀要以 http(s):// 开头、以 / 结尾，例如 https://ghfast.top/' })
+          return undefined
+        }
+        const list = [...(state?.github?.mirrors ?? config.github.mirrors)]
+        list.push({
+          id: `gh-${Date.now().toString(36)}`,
+          name: ghDraft.name.trim() || prefix,
+          prefix,
+          enabled: true,
+          order: (list.length + 1) * 10,
+          lastMs: null,
+          lastOk: null,
+        })
+        return saveGithub({ mirrors: list }, '已添加速源')
+      }
+
+      const removeGithubMirror = (id) => {
+        const list = (state?.github?.mirrors ?? config.github.mirrors).filter((item) => item.id !== id)
+        return saveGithub({ mirrors: list }, '已删除加速源')
+      }
 
       /** 检测单个包管理器是否有新版本。 */
       const checkOne = async (id) => {
@@ -411,6 +497,7 @@ window.__ModuleLoader__.load({
         ...[
           ['managers', '包管理器'],
           ['registries', '镜像源'],
+          ['github', 'GitHub 加速'],
           ['cache', '缓存'],
           ['intercept', '拦截'],
         ].map(([key, label]) =>
@@ -710,6 +797,214 @@ window.__ModuleLoader__.load({
         ),
       )
 
+      /**
+       * GitHub 加速：给 `github:owner/repo` 这类安装铺路。
+       *
+       * 生效方式刻意做成「只对这一次调用生效」：`bin/dispatch.js` 判断要装的是 git 地址时，
+       * 给那个 pnpm 子进程注入 `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_0` / `GIT_CONFIG_VALUE_0`
+       * （git 2.31+ 的环境变量配置），不写 `~/.gitconfig`。
+       * 原因：写 gitconfig 是全局的，会连用户自己 `git push` 的地址一起改写。
+       */
+      const githubTab = (() => {
+        const github = state?.github ?? null
+        const mirrors = (github?.mirrors ?? config.github?.mirrors ?? [])
+          .slice()
+          .sort((a, b) => a.order - b.order)
+        const enabled = github?.enabled ?? config.github?.enabled ?? false
+        const autoTest = github?.autoTest ?? config.github?.autoTest ?? false
+        const effectivePrefix = github?.effectivePrefix ?? null
+        const legacyBlock = github?.legacyBlock ?? false
+
+        return h(
+          'div',
+          { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+          h(
+            'div',
+            { className: 'dpm-card' },
+            h(
+              'div',
+              { className: 'dpm-card-head' },
+              h('span', { className: 'dpm-card-title' }, 'GitHub 仓库安装加速'),
+              h(
+                'button',
+                { className: 'dpm-btn', disabled: busy !== '', onClick: () => void testGithubMirrors() },
+                busy === 'github' ? '处理中…' : '全部测速',
+              ),
+            ),
+            h(
+              'div',
+              { className: 'dpm-card-body' },
+              h(
+                'div',
+                { className: 'dpm-row' },
+                h(
+                  'div',
+                  { className: 'dpm-col' },
+                  h(
+                    'div',
+                    { className: 'dpm-inline' },
+                    h('span', { className: 'dpm-name' }, '启用 GitHub 加速'),
+                    h(Switch, {
+                      value: enabled,
+                      label: '启用 GitHub 加速',
+                      onChange: (value) => void saveGithub({ enabled: value }, value ? '已启用 GitHub 加速' : '已关闭 GitHub 加速'),
+                    }),
+                    effectivePrefix
+                      ? h(Badge, { tone: 'ok' }, `安装时使用 ${effectivePrefix}`)
+                      : h(Badge, { tone: 'bad' }, '未启用'),
+                  ),
+                  h(
+                    'div',
+                    { className: 'dpm-note' },
+                    '只在「通过本插件安装 GitHub 地址」时，给那一次 git / pnpm 调用注入 url.<镜像>.insteadOf 环境变量（git 2.31+ 的临时配置）。不写 ~/.gitconfig、不改任何文件，你自己的仓库推送完全不受影响。',
+                  ),
+                ),
+              ),
+              h(
+                'div',
+                { className: 'dpm-row' },
+                h(
+                  'div',
+                  { className: 'dpm-col' },
+                  h(
+                    'div',
+                    { className: 'dpm-inline' },
+                    h('span', { className: 'dpm-name' }, '自动检测连接速度'),
+                    h(Switch, {
+                      value: autoTest,
+                      label: '自动检测连接速度',
+                      onChange: (value) => void saveGithub({ autoTest: value }, value ? '已开启自动测速：每次应用前先测一遍' : '已关闭自动测速：直接用排在最前的源'),
+                    }),
+                  ),
+                  h(
+                    'div',
+                    { className: 'dpm-note' },
+                    autoTest
+                      ? '每次应用前先用 git ls-remote 测一遍，取可用里最快的那个。'
+                      : '关闭时直接用排在最前的可用源，省掉每次十几秒的测速。',
+                  ),
+                ),
+              ),
+              legacyBlock
+                ? h(
+                    'div',
+                    { className: 'dpm-note dpm-hint-warn', style: { padding: '0 16px 12px' } },
+                    `检测到旧版本写入 ~/.gitconfig 的镜像块（${github?.legacyPrefix ?? ''}），已自动清理，以后不再写那里。`,
+                  )
+                : null,
+            ),
+          ),
+          h(
+            'div',
+            { className: 'dpm-card' },
+            h(
+              'div',
+              { className: 'dpm-card-head' },
+              h('span', { className: 'dpm-card-title' }, '加速源（按顺序尝试）'),
+              h('span', { className: 'dpm-mono' }, effectivePrefix ? `本次生效：${effectivePrefix}` : '未启用'),
+            ),
+            h(
+              'div',
+              { className: 'dpm-card-body' },
+              mirrors.length === 0
+                ? h('div', { className: 'dpm-note', style: { padding: 16 } }, '还没有加速源，先在下面添加一个。')
+                : mirrors.map((mirror, index) => {
+                    const speed =
+                      typeof mirror.lastMs === 'number'
+                        ? h(Badge, { tone: mirror.lastOk ? 'ok' : 'bad' }, `${mirror.lastMs}ms`)
+                        : null
+                    const active = Boolean(effectivePrefix) && effectivePrefix === mirror.prefix
+                    return h(
+                      'div',
+                      { className: 'dpm-row', key: mirror.id },
+                      h(Switch, {
+                        value: mirror.enabled,
+                        label: `${mirror.name} 启停`,
+                        onChange: (value) => void patchGithubMirror(mirror.id, { enabled: value }),
+                      }),
+                      h(
+                        'div',
+                        { className: 'dpm-col' },
+                        h(
+                          'div',
+                          { className: 'dpm-inline' },
+                          h('span', { className: 'dpm-name' }, mirror.name),
+                          h(Badge, null, `#${index + 1}`),
+                          active ? h(Badge, { tone: 'brand' }, '正在使用') : null,
+                          speed,
+                        ),
+                        h('div', { className: 'dpm-mono' }, mirror.prefix),
+                      ),
+                      h(
+                        'button',
+                        { className: 'dpm-btn', disabled: busy !== '', title: '上移', onClick: () => void moveGithubMirror(mirror.id, -1) },
+                        '↑',
+                      ),
+                      h(
+                        'button',
+                        { className: 'dpm-btn', disabled: busy !== '', title: '下移', onClick: () => void moveGithubMirror(mirror.id, 1) },
+                        '↓',
+                      ),
+                      h(
+                        'button',
+                        { className: 'dpm-btn', disabled: busy !== '', onClick: () => void applyGithubMirror(mirror.id) },
+                        active ? '正在使用' : '用这个',
+                      ),
+                      h(
+                        'button',
+                        { className: 'dpm-btn', 'data-kind': 'danger', disabled: busy !== '', onClick: () => void removeGithubMirror(mirror.id) },
+                        '删除',
+                      ),
+                    )
+                  }),
+            ),
+          ),
+          h(
+            'div',
+            { className: 'dpm-card' },
+            h('div', { className: 'dpm-card-head' }, h('span', { className: 'dpm-card-title' }, '添加速源')),
+            h(
+              'div',
+              { className: 'dpm-row', style: { borderBottom: 0 } },
+              h('input', {
+                className: 'dpm-input',
+                placeholder: '名称（可选，例如：ghfast）',
+                value: ghDraft.name,
+                onChange: (event) => setGhDraft({ ...ghDraft, name: event.target.value }),
+                style: { maxWidth: 220 },
+              }),
+              h('input', {
+                className: 'dpm-input',
+                placeholder: 'https://ghfast.top/',
+                value: ghDraft.prefix,
+                onChange: (event) => setGhDraft({ ...ghDraft, prefix: event.target.value }),
+              }),
+              h('button', { className: 'dpm-btn', 'data-kind': 'primary', disabled: busy !== '', onClick: () => void addGithubMirror() }, '添加'),
+            ),
+          ),
+          h(
+            'div',
+            { className: 'dpm-card' },
+            h('div', { className: 'dpm-card-head' }, h('span', { className: 'dpm-card-title' }, '说明')),
+            h(
+              'div',
+              { className: 'dpm-card-body' },
+              h(
+                'div',
+                { className: 'dpm-note' },
+                '作用范围只有「本插件派出去的那次安装」：终端里经 shim 装的 git 地址、以及面板里触发的安装。宿主插件页点「安装」时，它自己的 git ls-remote 连接检查由宿主直接跑，不经过本插件（那一步用不到这里的加速）。',
+              ),
+              h(
+                'div',
+                { className: 'dpm-note' },
+                '测速用的是 git 协议，不是 HTTP：有的镜像网页能开但 git 不通。',
+              ),
+              h('div', { className: 'dpm-note' }, '不会修改 ~/.gitconfig，也不会影响你自己的 git push / pull：环境变量只在那一个子进程里有效，进程结束就没了。'),
+            ),
+          ),
+        )
+      })()
+
       const cacheTab = h(
         'div',
         { className: 'dpm-card' },
@@ -792,12 +1087,23 @@ window.__ModuleLoader__.load({
                 h(
                   'div',
                   { className: 'dpm-note' },
-                  '把 DSH 插件安装器的 pnpmCommand 指向本插件生成的 shim，安装插件时自动享受多镜像源回退。',
+                  '把 DSH 插件安装器的 pnpmCommand 指向本插件生成的 shim，安装插件时自动享受多镜像源回退；「添加插件」弹窗里选中的安装源也会按这里的镜像顺序同步（弹窗里显式选的源排最前，其余作回退）。',
                 ),
                 h(
                   'div',
                   { className: 'dpm-mono' },
                   `当前 pnpmCommand：${state.pnpmCommand || '（未读到插件安装器配置）'}`,
+                ),
+                h(
+                  'div',
+                  { className: 'dpm-mono' },
+                  `当前安装源：${
+                    state.pluginRegistries?.registry ?? '（跟随 pnpm 自身配置）'
+                  }${
+                    (state.pluginRegistries?.fallbackRegistries ?? []).length > 0
+                      ? ` → ${state.pluginRegistries.fallbackRegistries.join(' → ')}`
+                      : ''
+                  }`,
                 ),
               ),
               h(Switch, {
@@ -887,6 +1193,7 @@ window.__ModuleLoader__.load({
           : null,
         tab === 'managers' ? managersTab : null,
         tab === 'registries' ? registriesTab : null,
+        tab === 'github' ? githubTab : null,
         tab === 'cache' ? cacheTab : null,
         tab === 'intercept' ? interceptTab : null,
       )
